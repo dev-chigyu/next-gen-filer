@@ -23,7 +23,7 @@ Python と PySide6 で構築されており、ローカルファイルの操作�
 
 Pythonのインストール不要で、以下の手順ですぐに利用できます。
 
-1. **ZIPのダウンロード**：[最新リリースページ](https://github.com/KotaOkano/next-gen-filer/releases/latest)のAssetsから `NextGenFiler_配布用.zip` を取得（※緑色の「Code」ボタンのZIPは非推奨）
+1. **ZIPのダウンロード**：[最新リリースページ](https://github.com/dev-chigyu/next-gen-filer/releases/latest)のAssetsから `NextGenFiler_配布用.zip` を取得（※緑色の「Code」ボタンのZIPは非推奨）
 2. **解凍**：ダウンロードしたZIPを任意の場所へ展開
 3. **起動**：`NextGenFiler.bat` をダブルクリック（初回は数分の自動セットアップあり）
 4. **ショートカット作成**（任意）：`NextGenFiler.bat` からデスクトップ等へショートカットを作成
@@ -38,7 +38,7 @@ Pythonのインストール不要で、以下の手順ですぐに利用でき�
 
 1. リポジトリをクローンします。
    ```bash
-   git clone https://github.com/KotaOkano/next-gen-filer.git
+   git clone https://github.com/dev-chigyu/next-gen-filer.git
    cd next-gen-filer
    ```
 2. 仮想環境を作成し、依存ライブラリをインストールします。
