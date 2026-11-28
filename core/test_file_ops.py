@@ -591,6 +591,42 @@ class ZipTests(FileOpsTestCase):
         write(os.path.join(self.dst, "a.txt"), "old")
         file_ops.extract_zip(archive, self.dst)
         self.assertEqual(read(os.path.join(self.dst, "a.txt")), "new")
+    def test_extract_bad_crc_keeps_existing_file(self):
+        import zipfile
+
+        archive = os.path.join(self.root, "bad.zip")
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("a.txt", "hello zip world")
+        with open(archive, "rb") as f:
+            data = bytearray(f.read())
+        pos = data.index(b"hello zip world")
+        data[pos] ^= 0xFF  # 保存データを壊して CRC 不一致にする
+        with open(archive, "wb") as f:
+            f.write(data)
+        write(os.path.join(self.dst, "a.txt"), "old")
+        with self.assertRaises(zipfile.BadZipFile):
+            file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+        self.assertEqual(os.listdir(self.dst), ["a.txt"])  # 一時フォルダも残らない
+
+    def test_extract_cancel_keeps_destination_untouched(self):
+        write(os.path.join(self.src, "a.txt"), "new-a")
+        write(os.path.join(self.src, "b.txt"), "new-b")
+        archive = file_ops.create_zip(
+            [os.path.join(self.src, "a.txt"), os.path.join(self.src, "b.txt")], self.root
+        )
+        write(os.path.join(self.dst, "a.txt"), "old")
+        calls = {"n": 0}
+
+        def cancelled():
+            calls["n"] += 1
+            return calls["n"] > 2
+
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.extract_zip(archive, self.dst, is_cancelled=cancelled)
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+        self.assertFalse(os.path.exists(os.path.join(self.dst, "b.txt")))
+        self.assertEqual(os.listdir(self.dst), ["a.txt"])
 
 
 
@@ -659,6 +695,32 @@ class ArchiveBrowseTests(FileOpsTestCase):
         path = file_ops.extract_zip_entry(archive, "sub/inner.txt", out)
         self.assertEqual(path, os.path.join(out, "sub", "inner.txt"))
         self.assertEqual(read(path), "inner-content")
+    def test_extract_entry_overwrites_existing_file(self):
+        archive = self._make_archive()
+        out = os.path.join(self.root, "one")
+        write(os.path.join(out, "sub", "inner.txt"), "old")
+        path = file_ops.extract_zip_entry(archive, "sub/inner.txt", out)
+        self.assertEqual(read(path), "inner-content")
+        leftovers = [n for n in os.listdir(os.path.join(out, "sub")) if n.startswith(".ngf-")]
+        self.assertEqual(leftovers, [])  # 一時ファイルが残らない
+
+    def test_extract_entry_bad_crc_keeps_existing_file(self):
+        import zipfile
+
+        archive = os.path.join(self.root, "bad1.zip")
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("a.txt", "hello zip world")
+        with open(archive, "rb") as f:
+            data = bytearray(f.read())
+        pos = data.index(b"hello zip world")
+        data[pos] ^= 0xFF  # 保存データを壊して CRC 不一致にする
+        with open(archive, "wb") as f:
+            f.write(data)
+        write(os.path.join(self.dst, "a.txt"), "old")
+        with self.assertRaises(zipfile.BadZipFile):
+            file_ops.extract_zip_entry(archive, "a.txt", self.dst)
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+        self.assertEqual(os.listdir(self.dst), ["a.txt"])
 
     def test_extract_single_entry_default_temp(self):
         path = file_ops.extract_zip_entry(self._make_archive(), "root.txt")

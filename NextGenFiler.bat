@@ -38,7 +38,11 @@ if not exist "python\.setup_done" (
     )
 
     echo [2/2] Installing required libraries...
-    "python\python.exe" -m pip install -r requirements.txt --no-warn-script-location
+    if exist "requirements-locked.txt" (
+        "python\python.exe" -m pip install --require-hashes -r requirements-locked.txt --no-warn-script-location
+    ) else (
+        "python\python.exe" -m pip install -r requirements.txt --no-warn-script-location
+    )
 
     if errorlevel 1 (
         echo.

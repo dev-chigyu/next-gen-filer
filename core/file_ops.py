@@ -643,9 +643,14 @@ def extract_zip(
 
     既存のファイルは上書きする。ZIP 内のパスが dest_dir の外を指す項目 (Zip Slip) は
     展開しない。展開先の中にシンボリックリンクがある場合も、そのリンクを経由して
-    外へ書き込む項目は展開しない (書き込み直前に実パスで確認する)。
+    外へ書き込む項目は展開しない (実パスで確認する)。
     項目数・展開後サイズには安全上限があり、超過する ZIP は展開しない。
-    キャンセル時は展開済みのファイルが残ることがある。
+
+    展開はステージング方式で行う: まず dest_dir 内の一時フォルダへ全部を展開し
+    (この時点で CRC 検証まで完了する)、全部成功したら各ファイルを os.replace()
+    で本来の場所へ移す。展開中の失敗・キャンセルでは展開先は一切変更されず、
+    既存ファイルが壊れることはない。移し替えの途中で失敗した場合は、
+    移し替え済みのファイルが残ることがある。
     """
     _require_exists(archive)
     if not os.path.isdir(dest_dir):
@@ -660,55 +665,61 @@ def extract_zip(
         total = _check_zip_extract_limits(infos, dest_abs)
         done = 0
         written_total = 0
-        for info in infos:
-            _check_cancelled(is_cancelled)
-            parts = [p for p in info.filename.replace("\\", "/").split("/") if p not in ("", ".")]
-            if not parts or any(p == ".." for p in parts):
-                done += info.file_size
-                continue  # 外側への展開や空の名前は受け付けない
-            target = os.path.join(dest_abs, *parts)
-            if os.path.normcase(target) != os.path.normcase(dest_abs) and not _is_inside(target, dest_abs):
-                done += info.file_size
-                continue
-            if not _realpath_inside(target, dest_real):
-                done += info.file_size
-                continue  # リンク経由で展開先の外へ出る項目は展開しない
-            top = os.path.join(dest_abs, parts[0])
-            if parts[0] not in seen_top:
-                seen_top.add(parts[0])
-                created.append(top)
-            if info.is_dir():
-                os.makedirs(target, exist_ok=True)
-            else:
-                parent_dir = os.path.dirname(target)
-                os.makedirs(parent_dir, exist_ok=True)
-                # 書き込み直前に親フォルダの実パスを再確認する (リンク対策)
-                if not _realpath_inside(parent_dir, dest_real):
+        staging = tempfile.mkdtemp(prefix=".ngf-extract-", dir=dest_abs)
+        try:
+            staged: list = []  # (ステージング内パス, 最終パス) ファイル分
+            staged_dirs: list = []  # 最終パス (フォルダ項目分)
+            for info in infos:
+                _check_cancelled(is_cancelled)
+                parts = [p for p in info.filename.replace("\\", "/").split("/") if p not in ("", ".")]
+                if not parts or any(p == ".." for p in parts):
+                    done += info.file_size
+                    continue  # 外側への展開や空の名前は受け付けない
+                target = os.path.join(dest_abs, *parts)
+                if os.path.normcase(target) != os.path.normcase(dest_abs) and not _is_inside(target, dest_abs):
                     done += info.file_size
                     continue
-                try:
-                    with zf.open(info) as inp, open(target, "wb") as out:
+                if not _realpath_inside(target, dest_real):
+                    done += info.file_size
+                    continue  # リンク経由で展開先の外へ出る項目は展開しない
+                top = os.path.join(dest_abs, parts[0])
+                if parts[0] not in seen_top:
+                    seen_top.add(parts[0])
+                    created.append(top)
+                if info.is_dir():
+                    staged_dirs.append(target)
+                else:
+                    staged_path = os.path.join(staging, *parts)
+                    os.makedirs(os.path.dirname(staged_path), exist_ok=True)
+                    with zf.open(info) as inp, open(staged_path, "wb") as out:
                         written_total += _copy_zip_entry(inp, out, info.file_size, is_cancelled)
-                except ValueError:
-                    _remove_quietly(target)  # 申告詐称が判明した書きかけを残さない
-                    raise
-                if written_total > total:
-                    _remove_quietly(target)
-                    raise ValueError(
-                        "ZIP の展開サイズが申告された合計を超えたため、展開を中止しました "
-                        f"(申告合計: {format_size(total)} / "
-                        f"実際の展開サイズ: {format_size(written_total)})"
-                    )
-                try:
-                    import datetime
-
-                    mtime = datetime.datetime(*info.date_time).timestamp()
-                    os.utime(target, (mtime, mtime))
-                except (OSError, ValueError, OverflowError):
-                    pass
-            done += info.file_size
-            if progress is not None:
-                progress(done, total)
+                    if written_total > total:
+                        raise ValueError(
+                            "ZIP の展開サイズが申告された合計を超えたため、展開を中止しました "
+                            f"(申告合計: {format_size(total)} / "
+                            f"実際の展開サイズ: {format_size(written_total)})"
+                        )
+                    try:
+                        mtime = datetime.datetime(*info.date_time).timestamp()
+                        os.utime(staged_path, (mtime, mtime))
+                    except (OSError, ValueError, OverflowError):
+                        pass
+                    staged.append((staged_path, target))
+                done += info.file_size
+                if progress is not None:
+                    progress(done, total)
+            # 全部の展開と検証が成功したので、本来の場所へ移す
+            for dir_path in staged_dirs:
+                os.makedirs(dir_path, exist_ok=True)
+            for staged_path, target in staged:
+                parent_dir = os.path.dirname(target)
+                os.makedirs(parent_dir, exist_ok=True)
+                # 移し替え直前に親フォルダの実パスを再確認する (リンク対策)
+                if not _realpath_inside(parent_dir, dest_real):
+                    continue
+                os.replace(staged_path, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     if progress is not None and total == 0:
         progress(0, 0)
     return created
@@ -796,6 +807,10 @@ def extract_zip_entry(archive: str, inner_path: str, dest_dir: Optional[str] = N
     ZIP 内パスが dest_dir の外を指す場合は展開しない (Zip Slip 対策)。
     展開先の中のシンボリックリンクを経由して外へ書き込む場合も展開しない。
     項目の申告サイズが上限 (MAX_ZIP_FILE_SIZE) を超える場合も展開しない。
+
+    展開先と同じフォルダの一時ファイルへ展開し、最後まで読み切れた
+    (CRC 検証が成功した) 場合だけ os.replace() で本来のファイルに
+    置き換える。失敗時は一時ファイルを消し、既存ファイルは変更しない。
     """
     _require_exists(archive)
     parts = _zip_entry_parts(inner_path)
@@ -830,17 +845,22 @@ def extract_zip_entry(archive: str, inner_path: str, dest_dir: Optional[str] = N
         # 書き込み直前に親フォルダの実パスを再確認する (リンク対策)
         if not _realpath_inside(parent_dir, dest_real):
             raise ValueError(f"展開先がフォルダの外になります: {inner_path}")
+        fd, tmp_path = tempfile.mkstemp(prefix=".ngf-", suffix=".tmp", dir=parent_dir)
         try:
-            with zf.open(info) as inp, open(target, "wb") as out:
+            with zf.open(info) as inp, os.fdopen(fd, "wb") as out:
                 _copy_zip_entry(inp, out, info.file_size, None)
-        except ValueError:
-            _remove_quietly(target)  # 申告詐称が判明した書きかけを残さない
+            try:
+                mtime = datetime.datetime(*info.date_time).timestamp()
+                os.utime(tmp_path, (mtime, mtime))
+            except (OSError, ValueError, OverflowError):
+                pass
+            # 置き換え直前に親フォルダの実パスを再確認する (リンク対策)
+            if not _realpath_inside(parent_dir, dest_real):
+                raise ValueError(f"展開先がフォルダの外になります: {inner_path}")
+            os.replace(tmp_path, target)
+        except BaseException:
+            _remove_quietly(tmp_path)  # 失敗した一時ファイルを残さない
             raise
-        try:
-            mtime = datetime.datetime(*info.date_time).timestamp()
-            os.utime(target, (mtime, mtime))
-        except (OSError, ValueError, OverflowError):
-            pass
     return target
 
 
