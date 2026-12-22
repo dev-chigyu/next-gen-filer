@@ -1159,6 +1159,7 @@ class PaneWidget(QWidget):
         self._drive_layout.setContentsMargins(0, 0, 0, 0)
         self._drive_layout.setSpacing(4)
         layout.addLayout(self._drive_layout)
+        self._drive_roots = None  # 前回表示したドライブ一覧（変わらなければ作り直さない）
         self._rebuild_drive_buttons()
 
         layout.addStretch()
@@ -1166,14 +1167,21 @@ class PaneWidget(QWidget):
 
     def _rebuild_drive_buttons(self):
         """ドライブのボタンを作り直す（USB メモリなどを後から挿しても、PC 一覧を開くと反映される）"""
+        # ドライブを1つずつ調べないので、切断済みのネットワークドライブでも固まらない
+        roots = tuple(info.absoluteFilePath() for info in QDir.drives())
+        if roots == self._drive_roots:
+            return  # 構成が変わっていなければ作り直さない
+        self._drive_roots = roots
+
         while self._drive_layout.count():
             widget = self._drive_layout.takeAt(0).widget()
             if widget is not None:
+                # 表示中のまま親から外すと一瞬だけ小さいウィンドウとして出てしまうため、先に隠す
+                widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
 
-        for info in QDir.drives():  # ドライブを1つずつ調べないので、切断済みのネットワークドライブでも固まらない
-            root = info.absoluteFilePath()
+        for root in roots:
             self._drive_layout.addWidget(self._make_quick_button(f"💽 {root.rstrip('/') or root}", root))
 
     def _build_nav_bar(self) -> QHBoxLayout:
@@ -1479,9 +1487,6 @@ class PaneWidget(QWidget):
         if path and not os.path.isdir(path):
             self._warn(f"フォルダが見つかりません:\n{native(path)}")
             return
-
-        if not path:
-            self._rebuild_drive_buttons()
 
         tab.navigate(path)
         self._sync_after_navigation(tab)
