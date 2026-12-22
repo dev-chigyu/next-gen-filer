@@ -2,6 +2,9 @@
 # NextGenFiler.bat の配布モードは --require-hashes でこれを使い、
 # ダウンロードした wheel がこのハッシュと一致しない場合はインストールしない。
 # バージョンを上げたら wheel を取り直してハッシュを再生成すること。
+# 検証は Windows 向け解決で行うこと (Windows 専用依存の漏れ防止):
+#   pip download --require-hashes -r requirements-locked.txt --only-binary=:all: \
+#     --platform win_amd64 --python-version 312 --implementation cp --abi cp312 --abi abi3 --abi none
 bcrypt==5.0.0 --hash=sha256:64ee8434b0da054d830fa8e89e1c8bf30061d539044a39524ff7dec90481e5c2
 cffi==2.1.1 --hash=sha256:f53e442b08449d42821fa4a4fba000095af9f62742a500f978a9f557ec44339a
 cryptography==50.0.2 --hash=sha256:7afa5a6602a9f29af1f3a2965f831bae7c9d5d597b7cbb716d41ab3b7d89879c
@@ -19,3 +22,4 @@ pywin32==312 --hash=sha256:b457f6d628a47e8a7346ce22acb7e1a46a4a78b52e1d17e1af568
 send2trash==2.2.0 --hash=sha256:7f540296d59744fbf2f88b0d6f3a484af78c94d3c20e0875a4d5eed61aef037c
 shiboken6==6.12.0 --hash=sha256:a1906cb8116869178c64b6bab52623bbc8b4ceed7b30bfc3c9aa0f6e67f6438e
 smbprotocol==1.17.0 --hash=sha256:bd1abff5417f5af83ca516a64ab8e5acece3dbdcf58d4e5e23e47f5165a77349
+sspilib==0.6.0 --hash=sha256:b841fabe630101d9e2be6ba56407a2a539087ee85d6ca1477748c21135c9f636

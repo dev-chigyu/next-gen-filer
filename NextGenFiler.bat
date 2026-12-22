@@ -46,7 +46,8 @@ if not exist "python\.setup_done" (
 
     if errorlevel 1 (
         echo.
-        echo [ERROR] Setup failed. Please check your internet connection.
+        echo [ERROR] Setup failed. Please check your internet connection and try again.
+        echo If it keeps failing, please report the error messages above.
         pause
         exit /b
     )
