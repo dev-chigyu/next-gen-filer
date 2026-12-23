@@ -18,45 +18,65 @@ if not exist "main.py" (
     exit /b
 )
 
-if not exist "python\.setup_done" (
-    echo ========================================================
-    echo  Setting up NextGenFiler for the first time...
-    echo  Please wait a few minutes. Do not close this window.
-    echo ========================================================
-    echo.
+rem Decide whether setup is needed by comparing the requirements hash.
+rem python\.setup_done stores the SHA-256 of the requirements file used
+rem for the last successful setup, so dependency updates are applied
+rem automatically on the next launch.
+set "REQFILE=requirements.txt"
+set "REQARGS=-r requirements.txt"
+if not exist "requirements-locked.txt" goto :dist_hash
+set "REQFILE=requirements-locked.txt"
+set "REQARGS=--require-hashes -r requirements-locked.txt"
 
-    "python\python.exe" -m pip --version >nul 2>&1
-    if errorlevel 1 (
-        echo [1/2] Installing pip...
-        "python\python.exe" "python\get-pip.py" --no-warn-script-location
-        if errorlevel 1 (
-            echo.
-            echo [ERROR] pip installation failed.
-            pause
-            exit /b
-        )
-    )
+:dist_hash
+set "REQHASH="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "%REQFILE%" SHA256 2^>nul') do if not defined REQHASH set "REQHASH=%%H"
+if defined REQHASH set "REQHASH=%REQHASH: =%"
+rem A valid SHA-256 hex string is exactly 64 characters; anything else
+rem means the hash could not be obtained, so fall through to setup.
+if defined REQHASH if "%REQHASH:~63,1%"=="" set "REQHASH="
+if defined REQHASH if not "%REQHASH:~64,1%"=="" set "REQHASH="
+set "SAVEDHASH="
+if exist "python\.setup_done" set /p SAVEDHASH=<"python\.setup_done"
+if not defined REQHASH goto :dist_setup
+if "%SAVEDHASH%"=="%REQHASH%" goto :dist_run
 
-    echo [2/2] Installing required libraries...
-    if exist "requirements-locked.txt" (
-        "python\python.exe" -m pip install --require-hashes -r requirements-locked.txt --no-warn-script-location
-    ) else (
-        "python\python.exe" -m pip install -r requirements.txt --no-warn-script-location
-    )
+:dist_setup
+echo ========================================================
+if exist "python\.setup_done" echo  Updating NextGenFiler libraries...
+if not exist "python\.setup_done" echo  Setting up NextGenFiler for the first time...
+echo  Please wait a few minutes. Do not close this window.
+echo ========================================================
+echo.
 
-    if errorlevel 1 (
-        echo.
-        echo [ERROR] Setup failed. Please check your internet connection and try again.
-        echo If it keeps failing, please report the error messages above.
-        pause
-        exit /b
-    )
+"python\python.exe" -m pip --version >nul 2>&1
+if not errorlevel 1 goto :dist_install
+echo [1/2] Installing pip...
+"python\python.exe" "python\get-pip.py" --no-warn-script-location
+if not errorlevel 1 goto :dist_install
+echo.
+echo [ERROR] pip installation failed.
+pause
+exit /b
 
-    echo done > "python\.setup_done"
-    echo.
-    echo Setup completed! Starting NextGenFiler...
-)
+:dist_install
+echo [2/2] Installing required libraries...
+"python\python.exe" -m pip install %REQARGS% --no-warn-script-location
+if not errorlevel 1 goto :dist_done
+echo.
+echo [ERROR] Setup failed. Please check your internet connection and try again.
+echo If it keeps failing, please report the error messages above.
+pause
+exit /b
 
+:dist_done
+rem Record the requirements hash (no trailing newline, so set /p reads it cleanly)
+if defined REQHASH <nul set /p "=%REQHASH%">"python\.setup_done"
+if not defined REQHASH <nul set /p "=done">"python\.setup_done"
+echo.
+echo Setup completed! Starting NextGenFiler...
+
+:dist_run
 start "" "python\pythonw.exe" "main.py"
 exit /b
 

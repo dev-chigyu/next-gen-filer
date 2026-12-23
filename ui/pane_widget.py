@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -521,6 +522,12 @@ class InteractiveTableView(QTableView):
             add("📄 新しいテキストファイル", pane.create_new_text_file)
             menu.addSeparator()
             add("貼り付け (Ctrl+V)", pane.paste_items)
+            current_path = pane.get_current_path()
+            if current_path:
+                menu.addSeparator()
+                add("⭐ お気に入りに追加", lambda: pane.add_favorite_requested.emit(current_path))
+                add("⌨️ ここでターミナルを開く", lambda: pane.open_terminal_here(current_path))
+                add("💻 VS Codeで開く", lambda: pane.open_vscode_here(current_path))
             menu.addSeparator()
             add_hidden_toggle()
         else:
@@ -549,6 +556,10 @@ class InteractiveTableView(QTableView):
             menu.addSeparator()
 
             add("エクスプローラーで開く", lambda: pane.open_in_explorer(path))
+            if os.path.isdir(path):
+                add("⭐ お気に入りに追加", lambda: pane.add_favorite_requested.emit(path))
+                add("⌨️ ここでターミナルを開く", lambda: pane.open_terminal_here(path))
+                add("💻 VS Codeで開く", lambda: pane.open_vscode_here(path))
             menu.addSeparator()
 
             add("📋 パスをコピー", lambda: pane.copy_path_to_clipboard(path))
@@ -1076,6 +1087,7 @@ class PaneWidget(QWidget):
     """左右独立して動作するデュアルペインの片側"""
 
     path_changed = Signal(str)  # 表示中のフォルダが変わった (ツリー連動用)
+    add_favorite_requested = Signal(str)  # お気に入りへの追加依頼 (MainWindow が受ける)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1673,6 +1685,47 @@ class PaneWidget(QWidget):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         except Exception as exc:  # noqa: BLE001
             self._warn(f"エクスプローラーを開けませんでした:\n{exc}")
+
+    def open_terminal_here(self, path: str):
+        """指定フォルダでターミナルを開く (Windows Terminal 優先、無ければ PowerShell)。"""
+        if not path or not os.path.isdir(path):
+            return
+        try:
+            wt = shutil.which("wt")
+            if wt:
+                subprocess.Popen([wt, "-d", native(path)])
+                return
+            powershell = shutil.which("powershell") or shutil.which("pwsh")
+            if powershell:
+                # cwd で開くので、パスの引用符処理 (シェルインジェクション) の心配がない
+                subprocess.Popen([powershell, "-NoExit"], cwd=path)
+                return
+        except OSError as exc:
+            self._warn(f"ターミナルを開けませんでした:\n{exc}")
+            return
+        self._warn("ターミナル (Windows Terminal / PowerShell) が見つかりませんでした。")
+
+    def open_vscode_here(self, path: str):
+        """指定フォルダを VS Code で開く。"""
+        if not path or not os.path.isdir(path):
+            return
+        code = shutil.which("code")
+        if not code:
+            self._warn(
+                "VS Code (code コマンド) が見つかりませんでした。\n"
+                "VS Code をインストールし、PATH に追加してください。"
+            )
+            return
+        try:
+            # code の実体は通常 bin\\code.cmd で、バッチファイルは直接起動できない。
+            # 実体の Code.exe があればそちらを起動し、無ければ cmd 経由で起動する
+            exe = os.path.join(os.path.dirname(os.path.dirname(code)), "Code.exe")
+            if os.path.isfile(exe):
+                subprocess.Popen([exe, native(path)])
+            else:
+                subprocess.Popen(["cmd", "/c", code, native(path)])
+        except OSError as exc:
+            self._warn(f"VS Code を開けませんでした:\n{exc}")
 
     def open_quick_look(self):
         tab = self.current_tab()

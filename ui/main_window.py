@@ -28,6 +28,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Next-Gen File Manager v{__version__}")
         self.setWindowIcon(create_app_icon())
         self.resize(1200, 800)
+        self._single_pane = False  # 1ペイン表示中かどうか
+        self._two_pane_sizes = None  # 2ペイン表示時のスプリッターサイズ (復元用)
 
         self.init_ui()
         self._restore_window_state()
@@ -48,11 +50,29 @@ class MainWindow(QMainWindow):
         splitter_state = settings.value("window/splitter")
         if splitter_state is not None:
             self.splitter.restoreState(splitter_state)
+        two_pane_sizes = settings.value("window/two_pane_sizes", [])
+        if isinstance(two_pane_sizes, (list, tuple)) and len(two_pane_sizes) == 3:
+            try:
+                self._two_pane_sizes = [int(s) for s in two_pane_sizes]
+            except (TypeError, ValueError):
+                self._two_pane_sizes = None
+        if settings.value("window/single_pane", False, type=bool):
+            side = settings.value("window/single_pane_side", "left")
+            self._set_single_pane(True, side if side in ("left", "right") else "left")
 
     def closeEvent(self, event):
         settings = self._settings()
         settings.setValue("window/geometry", self.saveGeometry())
         settings.setValue("window/splitter", self.splitter.saveState())
+        settings.setValue("window/single_pane", self._single_pane)
+        settings.setValue(
+            "window/single_pane_side",
+            "left" if self._active_pane is self.left_pane else "right",
+        )
+        if self._two_pane_sizes:
+            sizes = list(self._two_pane_sizes)
+            sizes[0] = self.splitter.sizes()[0]  # ツリー幅の変更は反映する
+            settings.setValue("window/two_pane_sizes", sizes)
         self.left_pane.save_state()
         self.right_pane.save_state()
         super().closeEvent(event)
@@ -82,7 +102,14 @@ class MainWindow(QMainWindow):
             tooltip="リモートサーバーやNASへSFTP接続するダイアログを開きます",
         )
 
-        for button in (self.analyzer_btn, self.file_tools_btn, self.sftp_btn):
+        self.pane_toggle_btn = self._create_button(
+            "🪟 1ペイン表示",
+            self.toggle_single_pane,
+            tooltip="アクティブなペインだけを表示します (Ctrl+Shift+P)",
+        )
+        self.pane_toggle_btn.setCheckable(True)
+
+        for button in (self.analyzer_btn, self.file_tools_btn, self.sftp_btn, self.pane_toggle_btn):
             layout.addWidget(button)
 
         layout.addStretch()  # ボタンを左側に寄せる
@@ -103,6 +130,8 @@ class MainWindow(QMainWindow):
 
         self.tree_sidebar = TreeSidebar()
         self.tree_sidebar.open_in_pane_signal.connect(self.handle_tree_navigation)
+        self.tree_sidebar.add_favorite_signal.connect(self._add_favorite)
+        self.tree_sidebar.favorite_activated.connect(self._open_favorite)
 
         self.left_pane = PaneWidget()
         self.right_pane = PaneWidget()
@@ -115,6 +144,8 @@ class MainWindow(QMainWindow):
         # ペインの現在地が変わったらツリーの選択を連動させる
         self.left_pane.path_changed.connect(self._sync_tree_to_pane)
         self.right_pane.path_changed.connect(self._sync_tree_to_pane)
+        self.left_pane.add_favorite_requested.connect(self._add_favorite)
+        self.right_pane.add_favorite_requested.connect(self._add_favorite)
 
         self.splitter.addWidget(self.tree_sidebar)
         self.splitter.addWidget(self.left_pane)
@@ -139,6 +170,9 @@ class MainWindow(QMainWindow):
 
         self.shortcut_search = QShortcut(QKeySequence("Ctrl+Shift+F"), self)
         self.shortcut_search.activated.connect(self.on_search_triggered)
+
+        self.shortcut_single_pane = QShortcut(QKeySequence("Ctrl+Shift+P"), self)
+        self.shortcut_single_pane.activated.connect(self.toggle_single_pane)
 
     # ------------------------------------------------------------------
     # ペイン操作
@@ -181,6 +215,8 @@ class MainWindow(QMainWindow):
             target_pane = self.right_pane
         else:
             return
+        if self._single_pane and not target_pane.isVisible():
+            self._set_single_pane(True, pane_side)
         target_pane.add_new_tab(path)
         self._activate_pane(target_pane)
 
@@ -196,6 +232,64 @@ class MainWindow(QMainWindow):
         path = pane.get_current_path()
         if path:
             self.tree_sidebar.select_path(path)
+
+    # ------------------------------------------------------------------
+    # 1ペイン / 2ペイン表示の切り替え
+    # ------------------------------------------------------------------
+    def toggle_single_pane(self):
+        """Ctrl+Shift+P / ツールバーボタン: 1ペイン表示と2ペイン表示を切り替える。"""
+        self._set_single_pane(not self._single_pane)
+
+    def _set_single_pane(self, single: bool, side: str = None):
+        """1ペイン表示にする (side 指定時はそのペインを、無指定時はアクティブペインを残す)。"""
+        if single:
+            if side == "left":
+                visible = self.left_pane
+            elif side == "right":
+                visible = self.right_pane
+            else:
+                visible = self._active_pane
+            hidden = self.right_pane if visible is self.left_pane else self.left_pane
+            if not self._single_pane:
+                sizes = self.splitter.sizes()
+                if len(sizes) == 3 and sizes[1] > 0 and sizes[2] > 0:
+                    self._two_pane_sizes = sizes
+            self._single_pane = True
+            hidden.hide()
+            visible.show()
+            self._activate_pane(visible)
+        else:
+            self._single_pane = False
+            self.left_pane.show()
+            self.right_pane.show()
+            self._restore_two_pane_sizes()
+        self.pane_toggle_btn.setChecked(self._single_pane)
+
+    def _restore_two_pane_sizes(self):
+        """2ペイン表示に戻したとき、元のスプリッター比率を復元する。"""
+        sizes = self._two_pane_sizes
+        if sizes and len(sizes) == 3 and all(s > 0 for s in sizes):
+            self.splitter.setSizes(sizes)
+            return
+        current = self.splitter.sizes()
+        total = sum(current) or self.splitter.width()
+        tree_width = current[0] if current else 250
+        rest = max(total - tree_width, 200)
+        self.splitter.setSizes([tree_width, rest // 2, rest - rest // 2])
+
+    # ------------------------------------------------------------------
+    # お気に入り
+    # ------------------------------------------------------------------
+    def _add_favorite(self, path: str):
+        if self.tree_sidebar.add_favorite(path):
+            self.get_active_pane().set_status(f"⭐ お気に入りに追加しました: {path}")
+        else:
+            self.get_active_pane().set_status("既にお気に入りにあります")
+
+    def _open_favorite(self, path: str):
+        pane = self.get_active_pane()
+        pane.navigate_to_path(path)  # フォルダが無ければ警告が出る
+        self._activate_pane(pane)
 
     # ------------------------------------------------------------------
     # ショートカットのハンドラ

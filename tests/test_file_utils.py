@@ -406,3 +406,28 @@ class IterationLimitTests(FileUtilsTestCase):
         enc = self.encrypt(src)
         out = file_utils.decrypt_file(enc, "pw-for-test")
         self.assertEqual(read_bytes(out), b"data")
+
+
+class DecodeTextBytesTests(unittest.TestCase):
+    """v1.5.0: Quick Look の Shift_JIS 文字化け修正 (エンコーディング判定)。"""
+
+    def test_utf8(self):
+        self.assertEqual(file_utils.decode_text_bytes("こんにちは".encode("utf-8")), "こんにちは")
+
+    def test_utf8_with_bom(self):
+        data = b"\xef\xbb\xbf" + "こんにちは".encode("utf-8")
+        self.assertEqual(file_utils.decode_text_bytes(data), "こんにちは")
+
+    def test_cp932(self):
+        self.assertEqual(file_utils.decode_text_bytes("こんにちは、世界".encode("cp932")), "こんにちは、世界")
+
+    def test_ascii(self):
+        self.assertEqual(file_utils.decode_text_bytes(b"hello\nworld"), "hello\nworld")
+
+    def test_empty(self):
+        self.assertEqual(file_utils.decode_text_bytes(b""), "")
+
+    def test_undecodable_falls_back_to_replace(self):
+        # UTF-8 でも CP932 でも読めないバイト列は置換文字で開く (例外にしない)
+        result = file_utils.decode_text_bytes(b"\x82\x20\xff\xfe\x00abc")
+        self.assertIn("abc", result)

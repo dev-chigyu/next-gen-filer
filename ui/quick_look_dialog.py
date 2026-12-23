@@ -3,6 +3,8 @@ from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QTextEdit
 from PySide6.QtGui import QPixmap, QKeyEvent
 from PySide6.QtCore import Qt, QUrl
 
+from core.file_utils import decode_text_bytes
+
 IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp']
 TEXT_EXTS = ['.txt', '.py', '.md', '.json', '.css', '.js', '.csv', '.log']
 HTML_EXTS = ['.html', '.htm']
@@ -62,9 +64,15 @@ class QuickLookDialog(QDialog):
         text_edit = QTextEdit()
         text_edit.setReadOnly(True)
         try:
-            with open(self.file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read(50000)  # 最大50KBまで読み込み
-            text_edit.setPlainText(content)
+            with open(self.file_path, 'rb') as f:
+                data = f.read(262144)  # 最大256KBまで読み込み
+            if len(data) == 262144:
+                # 途中で切れたマルチバイト文字で判定を誤らないよう、行の区切りまで戻す
+                cut = data.rfind(b"\n", len(data) - 4096)
+                if cut > 0:
+                    data = data[:cut]
+            # UTF-8 / Shift_JIS (CP932) のどちらでも文字化けしないよう判定して読む
+            text_edit.setPlainText(decode_text_bytes(data)[:50000])
         except Exception as e:
             text_edit.setPlainText(f"ファイルを読み込めませんでした: {e}")
         return text_edit

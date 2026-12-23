@@ -408,3 +408,21 @@ def shred_file(
     except OSError:
         pass
     os.remove(target)
+
+
+# ----------------------------------------------------------------------
+# テキストのエンコーディング判定 (Quick Look 用)
+# ----------------------------------------------------------------------
+def decode_text_bytes(data: bytes) -> str:
+    """テキストのバイト列を文字列にする。
+
+    UTF-8 (BOM 付き含む) を優先し、読めなければ Shift_JIS (CP932) として
+    読む。どちらでも読めない場合は、読めない部分を置換文字にして返す
+    (プレビュー用途なので、開けないより読める部分を見せる)。
+    """
+    for encoding in ("utf-8-sig", "utf-8", "cp932"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
