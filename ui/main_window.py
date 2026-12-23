@@ -74,7 +74,10 @@ class MainWindow(QMainWindow):
             self.right_pane.cancel_workers_and_wait()
         settings = self._settings()
         settings.setValue("window/geometry", self.saveGeometry())
-        settings.setValue("window/splitter", self.splitter.saveState())
+        if not self._single_pane:
+            # 1ペイン中は右ペイン幅0の状態なので保存しない (次回起動時に
+            # ツリーが極端に狭くなる原因になる)。ツリー幅は two_pane_sizes 側に残る
+            settings.setValue("window/splitter", self.splitter.saveState())
         settings.setValue("window/single_pane", self._single_pane)
         settings.remove("window/single_pane_side")  # 旧バージョンの設定値の掃除
         if self._two_pane_sizes:
@@ -137,6 +140,7 @@ class MainWindow(QMainWindow):
         self.splitter = QSplitter(Qt.Horizontal)
 
         self.tree_sidebar = TreeSidebar()
+        self.tree_sidebar.setMinimumWidth(200)  # 1ペイン起動時などに極端に狭くならないように
         self.tree_sidebar.open_in_pane_signal.connect(self.handle_tree_navigation)
         self.tree_sidebar.add_favorite_signal.connect(self._add_favorite)
         self.tree_sidebar.favorite_activated.connect(self._open_favorite)
@@ -282,6 +286,10 @@ class MainWindow(QMainWindow):
             sizes = self.splitter.sizes()
             total = sum(sizes) or self.splitter.width()
             tree_width = sizes[0] if sizes and sizes[0] > 0 else 250
+            if tree_width <= 200:
+                # 起動時復元などでたたまれていたら開き直す (最小幅で200に
+                # 押し上げられた場合も含む)
+                tree_width = 250
             self.splitter.setSizes([tree_width, max(total - tree_width, 200), 0])
             self._activate_pane(self.left_pane)
         else:

@@ -262,6 +262,8 @@ ROLE_SIZE = Qt.UserRole + 1
 ROLE_MODIFIED = Qt.UserRole + 2
 ROLE_INNER = Qt.UserRole + 3
 ROLE_TYPE = Qt.UserRole + 4
+ROLE_PATH = Qt.UserRole + 5  # 検索結果の項目の実パス
+ROLE_LOCATION = Qt.UserRole + 6  # 検索結果の「場所」列のソート用
 
 
 class ArchiveSortFilterProxyModel(QSortFilterProxyModel):
@@ -307,6 +309,11 @@ class ArchiveSortFilterProxyModel(QSortFilterProxyModel):
             a, b = li.data(ROLE_MODIFIED), ri.data(ROLE_MODIFIED)
             a = -1.0 if a is None else a
             b = -1.0 if b is None else b
+            if a != b:
+                return a < b
+        elif column == 4:  # 場所 (検索結果のみ)
+            a = (li.data(ROLE_LOCATION) or "").casefold()
+            b = (ri.data(ROLE_LOCATION) or "").casefold()
             if a != b:
                 return a < b
 
@@ -357,6 +364,7 @@ class InteractiveTableView(QTableView):
             (Qt.Key_H, Qt.ControlModifier, pane.toggle_hidden_files),
             (Qt.Key_Backspace, Qt.NoModifier, pane.go_parent_directory),
             (Qt.Key_Up, Qt.AltModifier, pane.go_parent_directory),
+            (Qt.Key_Escape, Qt.NoModifier, pane.exit_folder_search),
         ]
 
     # ---- キー操作 ----------------------------------------------------
@@ -399,6 +407,9 @@ class InteractiveTableView(QTableView):
         tab = self._tab()
         if tab is not None and tab.in_archive:
             self.pane.set_status("アーカイブ内では名前を変更できません")
+            return
+        if tab is not None and tab.in_search_results:
+            self.pane.set_status("検索結果では名前を変更できません（元のフォルダで変更してください）")
             return
         index = index.siblingAtColumn(0)  # 名前の列だけが編集できる
         path = self._path_of(index)
@@ -635,6 +646,13 @@ class FileTab(QWidget):
         self.archive_proxy = ArchiveSortFilterProxyModel(self)
         self.archive_proxy.setSourceModel(self.archive_model)
 
+        # フォルダ内検索の結果表示用 (名前・サイズ・種類・更新日時・場所)
+        self._search_keyword = ""
+        self.search_model = QStandardItemModel(self)
+        self.search_model.setHorizontalHeaderLabels(["名前", "サイズ", "種類", "更新日時", "場所"])
+        self.search_proxy = ArchiveSortFilterProxyModel(self)
+        self.search_proxy.setSourceModel(self.search_model)
+
         self.view = InteractiveTableView(pane, self)
         self.view.setModel(self.proxy)
         self._configure_view()
@@ -676,6 +694,7 @@ class FileTab(QWidget):
         self._history_index = len(self._history) - 1
 
     def _apply_path(self, path: str):
+        self._search_keyword = ""  # 移動したら検索結果表示は終わる
         parsed = split_archive_path(path)
         if parsed is not None:
             archive, inner = parsed
@@ -687,7 +706,7 @@ class FileTab(QWidget):
             self._archive = None
             self._inner = ""
             self._archive_entries = {}
-            self._use_fs_view()
+        self._use_fs_view()
         self.model.setRootPath(path)
         if path:
             self.view.setRootIndex(self.proxy.mapFromSource(self.model.index(path)))
@@ -776,6 +795,68 @@ class FileTab(QWidget):
         header = self.view.horizontalHeader()
         self.archive_proxy.sort(header.sortIndicatorSection(), header.sortIndicatorOrder())
 
+    # ---- フォルダ内検索の結果表示 --------------------------------------
+    @property
+    def in_search_results(self) -> bool:
+        return bool(self._search_keyword)
+
+    @property
+    def search_keyword(self) -> str:
+        return self._search_keyword
+
+    def show_search_results(self, keyword: str):
+        """検索結果表示に切り替える (結果は add_search_result で順次追加)。"""
+        self._search_keyword = keyword
+        self.search_model.removeRows(0, self.search_model.rowCount())
+        self._set_view_proxy(self.search_proxy)
+        self.view.setRootIndex(QModelIndex())
+        self.view.setColumnWidth(4, 320)  # 場所
+        header = self.view.horizontalHeader()
+        self.search_proxy.sort(header.sortIndicatorSection(), header.sortIndicatorOrder())
+
+    def add_search_result(self, path: str, is_dir: bool, size: int, modified: float):
+        name = os.path.basename(path.rstrip("/\\")) or path
+        location = os.path.dirname(path)
+        if is_dir:
+            type_text = "フォルダ"
+        else:
+            ext = os.path.splitext(name)[1].lstrip(".")
+            type_text = f"{ext.upper()} ファイル" if ext else "ファイル"
+        name_item = QStandardItem(name)
+        name_item.setEditable(False)
+        name_item.setData(is_dir, ROLE_IS_DIR)
+        name_item.setData(0 if is_dir else size, ROLE_SIZE)
+        name_item.setData(modified, ROLE_MODIFIED)
+        name_item.setData(type_text, ROLE_TYPE)
+        name_item.setData(path, ROLE_PATH)
+        name_item.setData(location, ROLE_LOCATION)
+        name_item.setToolTip(native(path))
+        size_item = QStandardItem("" if is_dir else file_ops.format_size(size))
+        size_item.setEditable(False)
+        type_item = QStandardItem(type_text)
+        type_item.setEditable(False)
+        date_item = QStandardItem(
+            datetime.datetime.fromtimestamp(modified).strftime("%Y/%m/%d %H:%M")
+            if modified else ""
+        )
+        date_item.setEditable(False)
+        location_item = QStandardItem(native(location))
+        location_item.setEditable(False)
+        location_item.setToolTip(native(location))
+        self.search_model.appendRow(
+            [name_item, size_item, type_item, date_item, location_item]
+        )
+
+    def clear_search_results(self):
+        """検索結果表示を抜けて、元のフォルダ表示に戻る。"""
+        self._search_keyword = ""
+        self._use_fs_view()
+        path = self._path
+        if path:
+            self.view.setRootIndex(self.proxy.mapFromSource(self.model.index(path)))
+        else:
+            self.view.setRootIndex(QModelIndex())
+
     @staticmethod
     def _is_valid_history_target(target: str) -> bool:
         if not target:
@@ -830,6 +911,8 @@ class FileTab(QWidget):
         self.filter_text = text
         if self.in_archive:
             self.archive_proxy.setFilterFixedString(text)
+        elif self.in_search_results:
+            self.search_proxy.setFilterFixedString(text)
         else:
             self.proxy.setFilterFixedString(text)
 
@@ -865,6 +948,10 @@ class FileTab(QWidget):
     def path_at(self, index: QModelIndex) -> str:
         if not index.isValid():
             return ""
+        if self.in_search_results:
+            source = self.search_proxy.mapToSource(index)
+            item = self.search_model.item(source.row(), 0)
+            return (item.data(ROLE_PATH) or "") if item is not None else ""
         if self.in_archive:
             source = self.archive_proxy.mapToSource(index)
             item = self.archive_model.item(source.row(), 0)
@@ -887,6 +974,18 @@ class FileTab(QWidget):
     def selection_summary(self) -> tuple:
         """(ファイル数, フォルダ数, ファイルの合計サイズ)。ディスクに触らずモデルの情報を使う。"""
         files = dirs = total = 0
+        if self.in_search_results:
+            for index in self.view.selectionModel().selectedRows(0):
+                source = self.search_proxy.mapToSource(index)
+                item = self.search_model.item(source.row(), 0)
+                if item is None:
+                    continue
+                if item.data(ROLE_IS_DIR):
+                    dirs += 1
+                else:
+                    files += 1
+                    total += item.data(ROLE_SIZE) or 0
+            return files, dirs, total
         if self.in_archive:
             for index in self.view.selectionModel().selectedRows(0):
                 source = self.archive_proxy.mapToSource(index)
@@ -912,6 +1011,58 @@ class FileTab(QWidget):
 # ----------------------------------------------------------------------
 # バックグラウンドでのファイル操作
 # ----------------------------------------------------------------------
+class FolderSearchWorker(QThread):
+    """現在のフォルダ以下を再帰的にファイル名検索する (UI を固めないため別スレッド)。"""
+
+    found = Signal(str, bool, int, float)  # パス, フォルダか, サイズ, 更新日時
+    done = Signal(int, bool)  # 件数, 上限で打ち切ったか
+
+    MAX_RESULTS = 10000
+
+    def __init__(self, root_dir: str, keyword: str, show_hidden: bool, parent=None):
+        super().__init__(parent)
+        self._root_dir = root_dir
+        self._keyword = keyword.casefold()
+        self._show_hidden = show_hidden
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        count = 0
+        truncated = False
+        try:
+            for current_root, dirs, files in os.walk(self._root_dir):
+                if self._cancelled:
+                    break
+                if not self._show_hidden:
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for name in dirs + files:
+                    if self._cancelled:
+                        break
+                    if not self._show_hidden and name.startswith("."):
+                        continue
+                    if self._keyword not in name.casefold():
+                        continue
+                    path = os.path.join(current_root, name)
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    is_dir = os.path.isdir(path)
+                    self.found.emit(path, is_dir, stat.st_size, stat.st_mtime)
+                    count += 1
+                    if count >= self.MAX_RESULTS:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+        except Exception:  # noqa: BLE001 - 検索中のエラーで落とさない
+            pass
+        self.done.emit(count, truncated)
+
+
 class FileOperationWorker(QThread):
     """コピー / 移動 / 削除を別スレッドで実行し、UI を固めない。"""
 
@@ -1136,6 +1287,8 @@ class PaneWidget(QWidget):
         self._view_widths = None  # 列幅 (全タブ共通・保存対象)
         self._view_sort = None  # (列, 並び順) (全タブ共通・保存対象)
         self._applying_view_settings = False
+        self._folder_search_worker: "FolderSearchWorker | None" = None
+        self._folder_search_tab: "FileTab | None" = None
         self._archive_worker: "ArchiveWorker | None" = None
         self._archive_progress: "QProgressDialog | None" = None
         self._archive_kind = ""
@@ -1168,7 +1321,16 @@ class PaneWidget(QWidget):
 
     def eventFilter(self, obj, event):
         if (
-            obj is self.tab_widget.tabBar()
+            obj is getattr(self, "folder_search_input", None)
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key_Escape
+        ):
+            self.exit_folder_search()
+            return True
+        tab_widget = getattr(self, "tab_widget", None)
+        if (
+            tab_widget is not None
+            and obj is tab_widget.tabBar()
             and event.type() == QEvent.Type.MouseButtonRelease
             and event.button() == Qt.MiddleButton
         ):
@@ -1246,11 +1408,16 @@ class PaneWidget(QWidget):
 
         self.path_input = QLineEdit()
         self.path_input.returnPressed.connect(self.on_path_entered)
-        layout.addWidget(self.path_input)
+        layout.addWidget(self.path_input, 3)
 
-        up_button = QPushButton("⬆ 上へ")
-        up_button.clicked.connect(self.go_parent_directory)
-        layout.addWidget(up_button)
+        self.folder_search_input = QLineEdit()
+        self.folder_search_input.setPlaceholderText("🔍 このフォルダ内を検索")
+        self.folder_search_input.setToolTip(
+            "現在のフォルダ以下をファイル名で検索します (Enter で検索、Esc で戻る)"
+        )
+        self.folder_search_input.returnPressed.connect(self._on_folder_search_entered)
+        self.folder_search_input.installEventFilter(self)
+        layout.addWidget(self.folder_search_input, 2)
 
         new_button = QPushButton("➕ 新規作成")
         new_menu = QMenu(new_button)
@@ -1492,9 +1659,16 @@ class PaneWidget(QWidget):
         if self.tab_widget.count() <= 1:
             return
         widget = self.tab_widget.widget(index)
+        if widget is self._folder_search_tab:
+            self._stop_folder_search()
+            self._folder_search_tab = None
         self.tab_widget.removeTab(index)
         if widget is not None:
             widget.deleteLater()  # モデルごと解放する
+        # Ctrl+W を連続で押せるよう、新しくアクティブになったタブへフォーカスを戻す
+        tab = self.current_tab()
+        if tab is not None:
+            QTimer.singleShot(0, tab.view.setFocus)
 
     def close_current_tab(self):
         """Ctrl+W: 現在のタブを閉じる (最後の1つは閉じない)。"""
@@ -1516,6 +1690,7 @@ class PaneWidget(QWidget):
         tab = self.current_tab()
         if tab is None:
             return
+        self._update_folder_search_enabled()
         self._update_nav_buttons()
         self.update_path_bar(tab.current_path)
         self._set_search_text(tab.filter_text)
@@ -1539,6 +1714,14 @@ class PaneWidget(QWidget):
         self._sync_after_navigation(tab)
 
     def _sync_after_navigation(self, tab: "FileTab"):
+        if not tab.in_search_results:
+            # 移動したらフォルダ内検索は終わり (ワーカーと入力欄を片付ける)
+            if self._folder_search_tab is tab:
+                self._stop_folder_search()
+                self._folder_search_tab = None
+            if self.folder_search_input.text():
+                self.folder_search_input.clear()
+        self._update_folder_search_enabled()
         path = tab.current_path
         if not path:
             self._rebuild_drive_buttons()
@@ -1630,6 +1813,80 @@ class PaneWidget(QWidget):
     def focus_path_bar(self):
         self.path_input.setFocus()
         self.path_input.selectAll()
+
+    # ==================================================================
+    # フォルダ内検索 (パス欄の横の検索ボックス)
+    # ==================================================================
+    def _update_folder_search_enabled(self):
+        tab = self.current_tab()
+        enabled = bool(tab and tab.current_path and not tab.in_archive)
+        self.folder_search_input.setEnabled(enabled)
+        # 薄文字（プレースホルダ）に今いるフォルダ名を出す
+        if enabled:
+            name = os.path.basename(tab.current_path.rstrip("/\\")) or tab.current_path
+            self.folder_search_input.setPlaceholderText(f"🔍 「{name}」内を検索")
+        else:
+            self.folder_search_input.setPlaceholderText("🔍 このフォルダ内を検索")
+
+    def _stop_folder_search(self):
+        worker = self._folder_search_worker
+        self._folder_search_worker = None
+        if worker is not None:
+            worker.cancel()
+            worker.wait(2000)
+            worker.deleteLater()
+
+    def _on_folder_search_entered(self):
+        keyword = self.folder_search_input.text().strip()
+        if not keyword:
+            self.exit_folder_search()
+            return
+        tab = self.current_tab()
+        if tab is None or not tab.current_path or tab.in_archive:
+            self.set_status("この画面ではフォルダ内検索はできません")
+            return
+        self._stop_folder_search()
+        self._folder_search_tab = tab
+        tab.show_search_results(keyword)
+        index = self.tab_widget.indexOf(tab)
+        if index >= 0:
+            self.tab_widget.setTabText(index, f"🔍 {keyword}")
+        self.set_status(f"「{keyword}」を検索中... (Esc で戻る)")
+        worker = FolderSearchWorker(tab.current_path, keyword, self.show_hidden, self)
+        worker.found.connect(self._on_folder_search_found)
+        worker.done.connect(self._on_folder_search_done)
+        self._folder_search_worker = worker
+        worker.start()
+        tab.view.setFocus()
+
+    def _on_folder_search_found(self, path, is_dir, size, modified):
+        tab = self._folder_search_tab
+        if tab is not None and self.tab_widget.indexOf(tab) >= 0:
+            tab.add_search_result(path, is_dir, size, modified)
+
+    def _on_folder_search_done(self, count, truncated):
+        tab = self._folder_search_tab
+        if tab is None or not tab.in_search_results:
+            return
+        note = "（多すぎるため先頭のみ表示）" if truncated else ""
+        self.set_status(
+            f"「{tab.search_keyword}」の検索結果: {count} 件{note} (Esc で戻る)"
+        )
+
+    def exit_folder_search(self):
+        """検索結果表示を抜けて元のフォルダ表示に戻る (Esc / 空で Enter)。"""
+        tab = self.current_tab()
+        self._stop_folder_search()
+        self._folder_search_tab = None
+        if self.folder_search_input.text():
+            self.folder_search_input.clear()
+        if tab is not None and tab.in_search_results:
+            tab.clear_search_results()
+            index = self.tab_widget.indexOf(tab)
+            if index >= 0:
+                self.tab_widget.setTabText(index, tab_title(tab.current_path))
+            self.update_selection_stats()
+            tab.view.setFocus()
 
     # ==================================================================
     # 開く・プレビュー・リネーム

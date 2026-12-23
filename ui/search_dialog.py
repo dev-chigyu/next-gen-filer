@@ -46,7 +46,7 @@ class SearchWorker(QThread):
 class SearchDialog(QDialog):
     def __init__(self, current_path, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("非同期再帰ファイル検索 (Ctrl+Shift+F)")
+        self.setWindowTitle("ファイル検索 (Ctrl+Shift+F)")
         self.resize(800, 500)
         self.search_root = current_path if current_path and os.path.isdir(current_path) else "C:\\"
         self.worker = None
