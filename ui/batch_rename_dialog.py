@@ -71,7 +71,7 @@ class BatchRenameDialog(QDialog):
         btn_cancel.clicked.connect(self.reject)
         
         btn_layout.addStretch()
-        btn_layout.addWidget(self.btn_cancel if hasattr(self, 'btn_cancel') else btn_cancel)
+        btn_layout.addWidget(btn_cancel)
         btn_layout.addWidget(self.btn_execute)
         layout.addLayout(btn_layout)
 

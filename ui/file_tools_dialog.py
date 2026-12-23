@@ -264,6 +264,7 @@ class FileToolsDialog(QDialog):
             return
 
         delete_original = self.delete_original_check.isChecked()
+        shred_passes = self.shred_passes_spin.value()
         if delete_original and not self._confirm(
             "元ファイルの削除の確認",
             "暗号化と検証に成功したあと、元のファイルを完全削除します（元に戻せません）。\n\n"
@@ -287,7 +288,7 @@ class FileToolsDialog(QDialog):
             try:
                 file_utils.verify_file(output, password, progress=verify_cb, is_cancelled=is_cancelled)
                 shred_started = True
-                file_utils.shred_file(path, progress=shred_cb, is_cancelled=is_cancelled)
+                file_utils.shred_file(path, passes=shred_passes, progress=shred_cb, is_cancelled=is_cancelled)
                 result["deleted"] = True
             except file_utils.OperationCancelled:
                 result["delete_error"] = "キャンセルされました"

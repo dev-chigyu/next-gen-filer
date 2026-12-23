@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 from datetime import datetime
@@ -34,7 +35,9 @@ class SearchWorker(QThread):
                         except Exception:
                             pass
         except Exception:
-            pass
+            logging.getLogger("NextGenFiler").exception(
+                "ファイル検索中にエラーが発生しました: %s", self.root_dir
+            )
 
     def stop(self):
         self.is_running = False
