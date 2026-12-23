@@ -1371,7 +1371,7 @@ class PaneWidget(QWidget):
         if self._view_sort:
             column, order = self._view_sort
             settings.setValue(f"{prefix}/sort_column", column)
-            settings.setValue(f"{prefix}/sort_order", int(order))
+            settings.setValue(f"{prefix}/sort_order", order.value)
 
     def restore_state(self):
         """保存されたタブ構成と表示設定を復元する (起動時に MainWindow が呼ぶ)。"""
@@ -1437,7 +1437,7 @@ class PaneWidget(QWidget):
             settings.setValue(f"{prefix}/column_widths", self._view_widths)
             column, order = self._view_sort
             settings.setValue(f"{prefix}/sort_column", column)
-            settings.setValue(f"{prefix}/sort_order", int(order))
+            settings.setValue(f"{prefix}/sort_order", order.value)
 
     def _apply_view_settings(self, except_tab=None):
         """保持している列幅・ソート・隠しファイル設定を各タブへ適用する。"""
