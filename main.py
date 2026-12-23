@@ -1,5 +1,5 @@
 # NextGenFiler
-# Copyright (c) 2026 岡野 航大 (Kota Okano) - https://github.com/KotaOkano
+# Copyright (c) 2026 岡野 航大 (Kota Okano) - https://github.com/dev-chigyu
 # Released under the MIT License
 
 import sys
