@@ -1,6 +1,7 @@
 import os
+import subprocess
 from datetime import datetime
-from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtCore import QDir, QThread, Signal, Qt
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, 
     QPushButton, QTableWidget, QTableWidgetItem, QLabel
@@ -108,7 +109,7 @@ class SearchDialog(QDialog):
             if path_item:
                 path = path_item.text()
                 try:
-                    os.system(f'explorer /select,"{path}"')
+                    subprocess.Popen(["explorer", "/select,", QDir.toNativeSeparators(path)])
                 except Exception:
                     pass
 
