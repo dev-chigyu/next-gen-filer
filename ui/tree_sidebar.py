@@ -17,13 +17,16 @@ class EditableFileSystemModel(QFileSystemModel):
 
 class CustomTreeView(QTreeView):
     """
-    - 左クリック: ペインは移動せず、フォルダの展開 / 折りたたみと選択のみ
+    - 左クリック: フォルダの展開 / 折りたたみと選択。あわせて
+      tree_item_clicked でパスを通知する (1ペイン表示中に開くかどうかは
+      MainWindow 側で決める。2ペイン表示中は移動しない)
     - ダブルクリック: 名前の変更はせず、通常のツリー展開・選択のみ
     - 右クリック1回: 左右ペインの新しいタブで開く ＋ 名前の変更メニューを表示
     - Ctrl + Enter / F2: インラインリネーム開始
     """
     open_in_pane_signal = Signal(str, str)
     add_favorite_signal = Signal(str)
+    tree_item_clicked = Signal(str)  # フォルダがクリックされた (パス)
 
     def __init__(self, model, parent=None):
         super().__init__(parent)
@@ -38,6 +41,13 @@ class CustomTreeView(QTreeView):
         # 左クリック押下時点のインデックスと展開状態 (離した時の開閉判定に使う)
         self._press_index = QPersistentModelIndex()
         self._press_expanded = False
+
+        self.clicked.connect(self._on_item_clicked)
+
+    def _on_item_clicked(self, index: QModelIndex):
+        # フォルダの場合だけパスを通知する (ファイル項目で警告を連発させない)
+        if index.isValid() and self.model().isDir(index):
+            self.tree_item_clicked.emit(self.model().filePath(index))
 
     def edit(self, index, trigger=None, event=None):
         # ドライブ名 (ルート) は名前変更できない。F2 / Ctrl+Enter と
@@ -130,6 +140,10 @@ class TreeSidebar(QWidget):
     @property
     def add_favorite_signal(self):
         return self.tree_view.add_favorite_signal
+
+    @property
+    def tree_item_clicked(self):
+        return self.tree_view.tree_item_clicked
 
     def __init__(self, parent=None):
         super().__init__(parent)

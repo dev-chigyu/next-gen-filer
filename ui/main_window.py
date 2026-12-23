@@ -57,8 +57,8 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 self._two_pane_sizes = None
         if settings.value("window/single_pane", False, type=bool):
-            side = settings.value("window/single_pane_side", "left")
-            self._set_single_pane(True, side if side in ("left", "right") else "left")
+            # 1ペイン表示は常に左ペインを表示する
+            self._set_single_pane(True)
 
     def closeEvent(self, event):
         if self.left_pane.has_running_worker() or self.right_pane.has_running_worker():
@@ -76,10 +76,7 @@ class MainWindow(QMainWindow):
         settings.setValue("window/geometry", self.saveGeometry())
         settings.setValue("window/splitter", self.splitter.saveState())
         settings.setValue("window/single_pane", self._single_pane)
-        settings.setValue(
-            "window/single_pane_side",
-            "left" if self._active_pane is self.left_pane else "right",
-        )
+        settings.remove("window/single_pane_side")  # 旧バージョンの設定値の掃除
         if self._two_pane_sizes:
             sizes = list(self._two_pane_sizes)
             sizes[0] = self.splitter.sizes()[0]  # ツリー幅の変更は反映する
@@ -116,7 +113,7 @@ class MainWindow(QMainWindow):
         self.pane_toggle_btn = self._create_button(
             "🪟 1ペイン表示",
             self.toggle_single_pane,
-            tooltip="アクティブなペインだけを表示します (Ctrl+Shift+P)",
+            tooltip="左ペインだけを表示します (Ctrl+Shift+P)",
         )
         self.pane_toggle_btn.setCheckable(True)
 
@@ -143,6 +140,7 @@ class MainWindow(QMainWindow):
         self.tree_sidebar.open_in_pane_signal.connect(self.handle_tree_navigation)
         self.tree_sidebar.add_favorite_signal.connect(self._add_favorite)
         self.tree_sidebar.favorite_activated.connect(self._open_favorite)
+        self.tree_sidebar.tree_item_clicked.connect(self._on_tree_item_clicked)
 
         self.left_pane = PaneWidget()
         self.right_pane = PaneWidget()
@@ -162,6 +160,10 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(self.left_pane)
         self.splitter.addWidget(self.right_pane)
         self.splitter.setSizes([250, 475, 475])
+        # ウィンドウのリサイズ時はツリー幅を保ち、ペイン側が伸縮する
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 1)
 
         # 最後にフォーカスのあったペインを覚えておく（ツリーやダイアログにフォーカスが移っても迷わない）
         self._active_pane = self.left_pane
@@ -226,10 +228,21 @@ class MainWindow(QMainWindow):
             target_pane = self.right_pane
         else:
             return
-        if self._single_pane and not target_pane.isVisible():
-            self._set_single_pane(True, pane_side)
+        if self._single_pane and target_pane is self.right_pane:
+            # 1ペイン表示は左ペイン固定なので、右ペインで開く場合は
+            # 2ペイン表示に戻してから開く
+            self._set_single_pane(False)
         target_pane.add_new_tab(path)
         self._activate_pane(target_pane)
+
+    def _on_tree_item_clicked(self, path: str):
+        """ツリーのフォルダがクリックされたときの処理。
+
+        1ペイン表示中だけ、左ペインの現在のタブで即座に開く。
+        2ペイン表示中は従来通りクリックでは移動しない。
+        """
+        if self._single_pane:
+            self.left_pane.navigate_to_path(path)
 
     def _activate_pane(self, pane: PaneWidget):
         """指定したペインをアクティブペインにし、フォーカスを移す。"""
@@ -251,41 +264,52 @@ class MainWindow(QMainWindow):
         """Ctrl+Shift+P / ツールバーボタン: 1ペイン表示と2ペイン表示を切り替える。"""
         self._set_single_pane(not self._single_pane)
 
-    def _set_single_pane(self, single: bool, side: str = None):
-        """1ペイン表示にする (side 指定時はそのペインを、無指定時はアクティブペインを残す)。"""
+    def _set_single_pane(self, single: bool):
+        """1ペイン / 2ペイン表示を切り替える。1ペイン表示は常に左ペインを表示する。
+
+        2ペインに戻したときは、1ペイン中に左ペインで開いていた内容が
+        そのまま左ペインに残り、左ペインがアクティブになる。
+        """
         if single:
-            if side == "left":
-                visible = self.left_pane
-            elif side == "right":
-                visible = self.right_pane
-            else:
-                visible = self._active_pane
-            hidden = self.right_pane if visible is self.left_pane else self.left_pane
             if not self._single_pane:
                 sizes = self.splitter.sizes()
                 if len(sizes) == 3 and sizes[1] > 0 and sizes[2] > 0:
                     self._two_pane_sizes = sizes
             self._single_pane = True
-            hidden.hide()
-            visible.show()
-            self._activate_pane(visible)
+            self.right_pane.hide()
+            self.left_pane.show()
+            # 左ペインに残りの全幅を使わせ、空きスペースを残さない
+            sizes = self.splitter.sizes()
+            total = sum(sizes) or self.splitter.width()
+            tree_width = sizes[0] if sizes and sizes[0] > 0 else 250
+            self.splitter.setSizes([tree_width, max(total - tree_width, 200), 0])
+            self._activate_pane(self.left_pane)
         else:
             self._single_pane = False
+            # 右ペインを表示するとスプリッターが幅を再配分してしまうため、
+            # ツリー幅は表示前に控えておく
+            tree_width = self.splitter.sizes()[0]
             self.left_pane.show()
             self.right_pane.show()
-            self._restore_two_pane_sizes()
+            self._restore_two_pane_sizes(tree_width)
+            self._activate_pane(self.left_pane)
         self.pane_toggle_btn.setChecked(self._single_pane)
 
-    def _restore_two_pane_sizes(self):
-        """2ペイン表示に戻したとき、元のスプリッター比率を復元する。"""
-        sizes = self._two_pane_sizes
-        if sizes and len(sizes) == 3 and all(s > 0 for s in sizes):
-            self.splitter.setSizes(sizes)
-            return
+    def _restore_two_pane_sizes(self, tree_width: int = 0):
+        """2ペイン表示に戻したとき、元の左右ペイン比率を復元する。
+
+        ツリー幅は現在の幅 (1ペイン表示中に変更した分を含む) を保つ。
+        """
         current = self.splitter.sizes()
         total = sum(current) or self.splitter.width()
-        tree_width = current[0] if current else 250
+        if tree_width <= 0:
+            tree_width = current[0] if current and current[0] > 0 else 250
         rest = max(total - tree_width, 200)
+        sizes = self._two_pane_sizes
+        if sizes and len(sizes) == 3 and sizes[1] > 0 and sizes[2] > 0:
+            left = rest * sizes[1] // (sizes[1] + sizes[2])
+            self.splitter.setSizes([tree_width, left, rest - left])
+            return
         self.splitter.setSizes([tree_width, rest // 2, rest - rest // 2])
 
     # ------------------------------------------------------------------
