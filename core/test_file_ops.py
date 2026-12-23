@@ -105,11 +105,20 @@ class MoveTests(FileOpsTestCase):
         self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
         self.assertEqual(read(dest), "new")
 
-    def test_move_to_same_folder_is_noop(self):
+    def test_move_to_same_folder_is_skipped(self):
         p = os.path.join(self.src, "a.txt")
         write(p, "hello")
-        self.assertEqual(file_ops.move_item(p, self.src), p)
+        with self.assertRaises(file_ops.ItemSkipped):
+            file_ops.move_item(p, self.src)
         self.assertEqual(read(p), "hello")
+
+    def test_move_to_same_folder_counts_as_skipped_in_batch(self):
+        p = os.path.join(self.src, "a.txt")
+        write(p, "hello")
+        result = file_ops.run_batch([p], lambda path: file_ops.move_item(path, self.src))
+        self.assertEqual(result.success_count, 0)
+        self.assertEqual(result.skipped, [p])
+        self.assertEqual(result.failed, [])
 
     def test_move_folder_into_itself_is_rejected(self):
         folder = os.path.join(self.src, "d")

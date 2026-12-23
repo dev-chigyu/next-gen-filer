@@ -394,7 +394,8 @@ def move_item(
     """src を dest_dir の中へ移動し、移動先のパスを返す。
 
     同名の項目がある場合の扱いは on_conflict で選ぶ (既定は別名にして両方残す)。
-    "skip" のときは ItemSkipped を送出する。
+    "skip" のときと、同じフォルダへの移動 (何も起きない) のときは
+    ItemSkipped を送出する (成功として数えないため)。
 
     同じドライブ内は名前の変更だけで済ませ、別ドライブ間はチャンクコピー + 削除で
     進捗報告と途中キャンセルに対応する (キャンセル時は src がそのまま残る)。
@@ -403,7 +404,7 @@ def move_item(
     if is_root(src):
         raise ValueError("ドライブ全体は移動できません")
     if _same_dir(os.path.dirname(os.path.abspath(src)), dest_dir):
-        return src  # 同じフォルダへの移動は何もしない
+        raise ItemSkipped("同じフォルダへの移動のためスキップしました")
     if os.path.isdir(src) and _is_inside(dest_dir, src):
         raise ValueError("フォルダを自分自身の中には移動できません")
 

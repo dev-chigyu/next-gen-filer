@@ -116,8 +116,16 @@ class SearchDialog(QDialog):
                 except Exception:
                     pass
 
-    def closeEvent(self, event):
+    def _stop_worker(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait()
+
+    def reject(self):
+        # Esc では closeEvent が呼ばれないため、ここでも後片付けする
+        self._stop_worker()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop_worker()
         event.accept()

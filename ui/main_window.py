@@ -61,6 +61,17 @@ class MainWindow(QMainWindow):
             self._set_single_pane(True, side if side in ("left", "right") else "left")
 
     def closeEvent(self, event):
+        if self.left_pane.has_running_worker() or self.right_pane.has_running_worker():
+            reply = QMessageBox.question(
+                self, "終了の確認",
+                "ファイル操作が実行中です。中断して終了しますか？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.left_pane.cancel_workers_and_wait()
+            self.right_pane.cancel_workers_and_wait()
         settings = self._settings()
         settings.setValue("window/geometry", self.saveGeometry())
         settings.setValue("window/splitter", self.splitter.saveState())

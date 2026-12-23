@@ -4,8 +4,10 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QTreeView, QFileSystemModel, QMenu,
     QLabel, QListWidget, QListWidgetItem,
 )
-from PySide6.QtCore import QDir, QModelIndex, QPersistentModelIndex, QSettings, Signal, Qt
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QSettings, Signal, Qt
 from PySide6.QtGui import QCursor, QMouseEvent
+
+from core import file_ops
 
 class EditableFileSystemModel(QFileSystemModel):
     def flags(self, index: QModelIndex):
@@ -36,6 +38,15 @@ class CustomTreeView(QTreeView):
         # 左クリック押下時点のインデックスと展開状態 (離した時の開閉判定に使う)
         self._press_index = QPersistentModelIndex()
         self._press_expanded = False
+
+    def edit(self, index, trigger=None, event=None):
+        # ドライブ名 (ルート) は名前変更できない。F2 / Ctrl+Enter と
+        # 右クリックメニューの「名前の変更」はどちらもここを通る
+        if index.isValid() and file_ops.is_root(self.model().filePath(index)):
+            return False
+        if trigger is None:
+            return super().edit(index)
+        return super().edit(index, trigger, event)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:

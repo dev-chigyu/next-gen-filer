@@ -217,6 +217,11 @@ class SFTPConnectDialog(QDialog):
             )
             self.table.setItem(row, 3, QTableWidgetItem(mtime_str))
 
+    def reject(self):
+        # Esc では closeEvent が呼ばれないため、ここでも切断する
+        self.sftp_manager.disconnect()
+        super().reject()
+
     def closeEvent(self, event):
         self.sftp_manager.disconnect()
         event.accept()

@@ -560,6 +560,19 @@ class InteractiveTableView(QTableView):
                 add("⭐ お気に入りに追加", lambda: pane.add_favorite_requested.emit(path))
                 add("⌨️ ここでターミナルを開く", lambda: pane.open_terminal_here(path))
                 add("💻 VS Codeで開く", lambda: pane.open_vscode_here(path))
+            if sys.platform == "win32":
+                if os.path.isfile(path):
+                    add("プログラムから開く", lambda: pane.open_with_dialog(path))
+                add("ショートカットを作成", lambda: pane.create_shortcut(path))
+                send_to_items = pane.send_to_items()
+                if send_to_items:
+                    send_to_menu = menu.addMenu("送る")
+                    for label, item_path in send_to_items:
+                        action = QAction(label, send_to_menu)
+                        action.triggered.connect(
+                            lambda _checked=False, item=item_path: pane.send_to(item, path)
+                        )
+                        send_to_menu.addAction(action)
             menu.addSeparator()
 
             add("📋 パスをコピー", lambda: pane.copy_path_to_clipboard(path))
@@ -1727,6 +1740,78 @@ class PaneWidget(QWidget):
         except OSError as exc:
             self._warn(f"VS Code を開けませんでした:\n{exc}")
 
+    def open_with_dialog(self, path: str):
+        """「プログラムから開く」ダイアログを表示する (Windows のみ)。"""
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            subprocess.Popen(["rundll32", "shell32.dll,OpenAs_RunDLL", native(path)])
+        except OSError as exc:
+            self._warn(f"「プログラムから開く」を表示できませんでした:\n{exc}")
+
+    def create_shortcut(self, path: str):
+        """同じフォルダにショートカット (.lnk) を作成する (Windows のみ)。"""
+        if not path:
+            return
+        try:
+            from win32com.client import Dispatch
+        except ImportError:
+            self._warn("ショートカットを作成できませんでした:\npywin32 がインストールされていません。")
+            return
+        folder = os.path.dirname(os.path.abspath(path))
+        name = os.path.basename(os.path.normpath(path)) or path
+        link_path = file_ops.unique_path(
+            os.path.join(folder, f"{name} - ショートカット.lnk")
+        )
+        try:
+            shell = Dispatch("WScript.Shell")
+            shortcut = shell.CreateShortcut(native(link_path))
+            shortcut.TargetPath = native(os.path.abspath(path))
+            shortcut.WorkingDirectory = native(folder)
+            shortcut.save()
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"ショートカットを作成できませんでした:\n{exc}")
+            return
+        self.set_status(f"ショートカットを作成しました: {os.path.basename(link_path)}")
+
+    @staticmethod
+    def send_to_items() -> list:
+        """「送る」メニューの項目 (表示名, パス) のリストを返す (Windows のみ)。"""
+        appdata = os.environ.get("APPDATA", "")
+        if not appdata:
+            return []
+        send_to_dir = os.path.join(appdata, "Microsoft", "Windows", "SendTo")
+        try:
+            names = sorted(os.listdir(send_to_dir), key=str.lower)
+        except OSError:
+            return []
+        items = []
+        for name in names:
+            item_path = os.path.join(send_to_dir, name)
+            if os.path.isfile(item_path):
+                items.append((os.path.splitext(name)[0], item_path))
+        return items
+
+    def send_to(self, item_path: str, path: str):
+        """「送る」の項目に対象パスを引数として渡して起動する (Windows のみ)。"""
+        target = item_path
+        if item_path.lower().endswith(".lnk"):
+            try:
+                from win32com.client import Dispatch
+
+                shell = Dispatch("WScript.Shell")
+                target = shell.CreateShortcut(native(item_path)).TargetPath
+            except Exception as exc:  # noqa: BLE001
+                self._warn(f"「送る」の項目を読み取れませんでした:\n{exc}")
+                return
+            if not target:
+                self._warn("「送る」の項目のリンク先が分かりませんでした。")
+                return
+        try:
+            subprocess.Popen([target, native(path)])
+        except OSError as exc:
+            self._warn(f"「送る」を実行できませんでした:\n{exc}")
+
     def open_quick_look(self):
         tab = self.current_tab()
         path = tab.current_item_path() if tab else ""
@@ -2145,3 +2230,33 @@ class PaneWidget(QWidget):
             )
             box.setDetailedText("\n".join(f"{native(path)}\n    → {reason}" for path, reason in result.failed))
             box.exec()
+
+    # ==================================================================
+    # アプリ終了時の後片付け
+    # ==================================================================
+    def has_running_worker(self) -> bool:
+        """ファイル操作 / ZIP 処理のワーカーが実行中かどうか。"""
+        return self._worker is not None or self._archive_worker is not None
+
+    def cancel_workers_and_wait(self):
+        """実行中ワーカーをキャンセルして終了を待つ (アプリ終了時用)。
+
+        done シグナルの終了処理 (_on_operation_finished 等) と競合しないよう、
+        先に参照を切り離してシグナル接続も解除してから待つ。
+        """
+        worker, progress = self._worker, self._progress
+        self._worker = self._progress = None
+        archive_worker, archive_progress = self._archive_worker, self._archive_progress
+        self._archive_worker = self._archive_progress = None
+        for w, p in ((worker, progress), (archive_worker, archive_progress)):
+            if p is not None:
+                p.hide()
+                p.deleteLater()
+            if w is not None:
+                try:
+                    w.done.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                w.cancel()
+                w.wait()
+                w.deleteLater()
