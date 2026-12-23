@@ -928,6 +928,84 @@ class ZipSecurityTests(FileOpsTestCase):
             result = file_ops.extract_zip_entry(archive, "a.txt", single)
             self.assertEqual(read(result), "hello")
 
+    def test_evaluate_normal_zip_needs_no_warning(self):
+        archive = self._make_zip("normal.zip", [("a.txt", "hello"), ("b.txt", "world")])
+        result = file_ops.evaluate_zip_archive(archive, self.dst)
+        self.assertFalse(result.needs_warning)
+        self.assertEqual(result.reasons, [])
+        self.assertEqual(result.entry_count, 2)
+        self.assertEqual(result.total_size, 10)
+        self.assertEqual(result.largest_size, 5)
+        self.assertGreater(result.archive_size, 0)
+
+    def test_evaluate_detects_high_ratio(self):
+        import zipfile
+
+        archive = os.path.join(self.root, "ratio.zip")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("zeros.bin", b"\0" * 10_000_000)
+        with mock.patch.object(file_ops, "WARN_ZIP_RATIO_TOTAL_SIZE", 1000):
+            result = file_ops.evaluate_zip_archive(archive)
+        self.assertIn(file_ops.ZIP_WARN_RATIO, result.reasons)
+        self.assertGreaterEqual(result.ratio, file_ops.WARN_ZIP_RATIO)
+
+    def test_evaluate_detects_too_many_entries_and_total(self):
+        archive = self._make_zip("many.zip", [("a.txt", "x" * 60), ("b.txt", "y" * 60)])
+        with mock.patch.object(file_ops, "MAX_ZIP_ENTRIES", 1), \
+                mock.patch.object(file_ops, "MAX_ZIP_TOTAL_SIZE", 100):
+            result = file_ops.evaluate_zip_archive(archive)
+        self.assertIn(file_ops.ZIP_WARN_ENTRIES, result.reasons)
+        self.assertIn(file_ops.ZIP_WARN_TOTAL, result.reasons)
+
+    def test_evaluate_detects_free_space_shortage(self):
+        archive = self._make_zip("big.zip", [("a.txt", "x" * 100)])
+        with mock.patch.object(file_ops.shutil, "disk_usage", return_value=mock.Mock(free=10)):
+            result = file_ops.evaluate_zip_archive(archive, self.dst)
+        self.assertIn(file_ops.ZIP_WARN_FREE_SPACE, result.reasons)
+        self.assertTrue(result.exceeds_free_space)
+        self.assertEqual(result.free_space, 10)
+
+    def test_evaluate_entry_over_file_size_cap(self):
+        archive = self._make_zip("entry.zip", [("a.txt", "x" * 100)])
+        with mock.patch.object(file_ops, "MAX_ZIP_FILE_SIZE", 10):
+            result = file_ops.evaluate_zip_entry(archive, "a.txt", self.dst)
+        self.assertIn(file_ops.ZIP_WARN_FILE_SIZE, result.reasons)
+        self.assertEqual(result.total_size, 100)
+        self.assertEqual(result.display_name, "a.txt")
+
+    def test_extract_allow_oversize_bypasses_caps(self):
+        archive = self._make_zip(
+            "oversize.zip", [("a.txt", "x" * 60), ("b.txt", "y" * 60)]
+        )
+        out = os.path.join(self.root, "out")
+        os.makedirs(out)
+        with mock.patch.object(file_ops, "MAX_ZIP_ENTRIES", 1), \
+                mock.patch.object(file_ops, "MAX_ZIP_FILE_SIZE", 10), \
+                mock.patch.object(file_ops, "MAX_ZIP_TOTAL_SIZE", 100):
+            with self.assertRaises(ValueError):
+                file_ops.extract_zip(archive, out)
+            created = file_ops.extract_zip(archive, out, allow_oversize=True)
+            self.assertEqual(len(created), 2)
+            single = os.path.join(self.root, "single")
+            os.makedirs(single)
+            with self.assertRaises(ValueError):
+                file_ops.extract_zip_entry(archive, "a.txt", single)
+            result = file_ops.extract_zip_entry(
+                archive, "a.txt", single, allow_oversize=True
+            )
+            self.assertEqual(read(result), "x" * 60)
+
+    def test_extract_allow_oversize_still_checks_free_space(self):
+        archive = self._make_zip("big.zip", [("a.txt", "x" * 100)])
+        out = os.path.join(self.root, "out")
+        os.makedirs(out)
+        with mock.patch.object(file_ops.shutil, "disk_usage", return_value=mock.Mock(free=10)):
+            with self.assertRaises(ValueError):
+                file_ops.extract_zip(archive, out, allow_oversize=True)
+            with self.assertRaises(ValueError):
+                file_ops.extract_zip_entry(archive, "a.txt", out, allow_oversize=True)
+        self.assertEqual(os.listdir(out), [])
+
     def test_copy_zip_entry_guard_rejects_oversized_stream(self):
         import io
 

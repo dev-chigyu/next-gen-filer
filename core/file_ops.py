@@ -19,12 +19,24 @@ TRASH_AVAILABLE = _send2trash is not None
 
 COPY_CHUNK_SIZE = 1024 * 1024  # チャンクコピーの読み書き単位 (1 MiB)
 
-# ZIP 展開の安全上限 (いわゆる ZIP 爆弾対策)。圧縮率による判定は、正規の
-# ディスクイメージなど極端に圧縮率の高い正当なファイルでも誤判定するため
-# 行わず、項目数・申告サイズ・実際に書き出したバイト数で制限する。
-MAX_ZIP_ENTRIES = 100_000  # 展開できる ZIP 内の項目数の上限
-MAX_ZIP_FILE_SIZE = 32 * 1024 ** 3  # 展開できる 1 項目あたりの展開後サイズの上限 (32 GiB)
-MAX_ZIP_TOTAL_SIZE = 100 * 1024 ** 3  # 展開できる ZIP 全体の展開後サイズの上限 (100 GiB)
+# ZIP 展開の安全上限 (いわゆる ZIP 爆弾対策)。上限を超える ZIP は、UI 側で
+# 警告ダイアログを出してユーザーが了承した場合だけ展開できる
+# (allow_oversize=True)。空き容量のチェックと、展開中に実際に書き出した
+# バイト数の監視は、了承後も常に有効。
+MAX_ZIP_ENTRIES = 100_000  # 警告なしで展開できる ZIP 内の項目数の上限
+MAX_ZIP_FILE_SIZE = 32 * 1024 ** 3  # 警告なしで展開できる 1 項目あたりの展開後サイズの上限 (32 GiB)
+MAX_ZIP_TOTAL_SIZE = 100 * 1024 ** 3  # 警告なしで展開できる ZIP 全体の展開後サイズの上限 (100 GiB)
+# 膨張率 (展開後合計 ÷ ZIP 自体のサイズ) がこれ以上で、かつ展開後合計が
+# 下のサイズを超える場合は、ZIP 爆弾の疑いとして警告する
+WARN_ZIP_RATIO = 1000
+WARN_ZIP_RATIO_TOTAL_SIZE = 10 * 1024 ** 3  # 10 GiB
+
+# 警告理由のコード (evaluate_zip_archive / evaluate_zip_entry が返す)
+ZIP_WARN_RATIO = "ratio"          # 膨張率が異常に大きい
+ZIP_WARN_ENTRIES = "entries"      # 項目数が多い
+ZIP_WARN_TOTAL = "total"          # 展開後合計が大きい
+ZIP_WARN_FILE_SIZE = "file_size"  # 1 項目の展開後サイズが大きい
+ZIP_WARN_FREE_SPACE = "free_space"  # 展開先の空き容量が足りない
 
 
 class OperationCancelled(Exception):
@@ -579,29 +591,144 @@ def _realpath_inside(path: str, real_parent: str) -> bool:
         return False
 
 
-def _check_zip_extract_limits(infos: list, dest_dir: str) -> int:
+@dataclass
+class ZipAssessment:
+    """ZIP を展開する前の評価結果 (evaluate_zip_archive / evaluate_zip_entry)。
+
+    reasons が空でなければ、UI 側で警告ダイアログを出す想定。
+    """
+
+    archive: str          # ZIP ファイルのパス
+    display_name: str     # ダイアログ等に出す名前 (単一項目の場合はその項目名)
+    archive_size: int     # ZIP 自体のサイズ (単一項目の場合は圧縮後サイズ)
+    entry_count: int      # 項目数 (単一項目の場合は 1)
+    total_size: int       # 展開後合計サイズ (単一項目の場合はその項目のサイズ)
+    largest_name: str     # 一番大きい項目の名前 (無ければ空文字)
+    largest_size: int     # 一番大きい項目の展開後サイズ
+    ratio: float          # 膨張率 (展開後合計 ÷ archive_size)
+    reasons: list = field(default_factory=list)  # 警告理由コードのリスト
+    free_space: Optional[int] = None  # 展開先の空き容量 (未指定なら None)
+
+    @property
+    def needs_warning(self) -> bool:
+        return bool(self.reasons)
+
+    @property
+    def exceeds_free_space(self) -> bool:
+        return ZIP_WARN_FREE_SPACE in self.reasons
+
+
+def evaluate_zip_archive(archive: str, dest_dir: Optional[str] = None) -> ZipAssessment:
+    """ZIP の中央ディレクトリだけを読んで、展開前の警告要否を評価する。
+
+    展開はしない。dest_dir を渡すと空き容量不足も警告理由に含める。
+    通常の ZIP では reasons が空になり、警告なしで展開できる。
+    """
+    _require_exists(archive)
+    archive_size = os.path.getsize(archive)
+    with zipfile.ZipFile(archive) as zf:
+        infos = zf.infolist()
+    total = sum(info.file_size for info in infos)
+    largest = max(infos, key=lambda info: info.file_size, default=None)
+    ratio = total / archive_size if archive_size > 0 else 0.0
+    reasons = []
+    if ratio >= WARN_ZIP_RATIO and total > WARN_ZIP_RATIO_TOTAL_SIZE:
+        reasons.append(ZIP_WARN_RATIO)
+    if len(infos) > MAX_ZIP_ENTRIES:
+        reasons.append(ZIP_WARN_ENTRIES)
+    if total > MAX_ZIP_TOTAL_SIZE:
+        reasons.append(ZIP_WARN_TOTAL)
+    if largest is not None and largest.file_size > MAX_ZIP_FILE_SIZE:
+        reasons.append(ZIP_WARN_FILE_SIZE)
+    free_space = None
+    if dest_dir is not None:
+        free_space = shutil.disk_usage(dest_dir).free
+        if total > free_space:
+            reasons.append(ZIP_WARN_FREE_SPACE)
+    return ZipAssessment(
+        archive=archive,
+        display_name=os.path.basename(archive),
+        archive_size=archive_size,
+        entry_count=len(infos),
+        total_size=total,
+        largest_name=largest.filename if largest is not None else "",
+        largest_size=largest.file_size if largest is not None else 0,
+        ratio=ratio,
+        reasons=reasons,
+        free_space=free_space,
+    )
+
+
+def evaluate_zip_entry(
+    archive: str, inner_path: str, dest_dir: Optional[str] = None
+) -> ZipAssessment:
+    """ZIP 内の1項目だけを展開する場合の警告要否を評価する (展開はしない)。
+
+    項目の展開後サイズが上限 (MAX_ZIP_FILE_SIZE) を超える場合と、
+    dest_dir の空き容量を超える場合に警告理由が付く。
+    項目が見つからない場合は FileNotFoundError。
+    """
+    _require_exists(archive)
+    parts = _zip_entry_parts(inner_path)
+    if not parts:
+        raise ValueError(f"不正な ZIP 内パスです: {inner_path}")
+    wanted = "/".join(parts)
+    with zipfile.ZipFile(archive) as zf:
+        info = None
+        for candidate in zf.infolist():
+            if not candidate.is_dir() and "/".join(_zip_entry_parts(candidate.filename)) == wanted:
+                info = candidate
+                break
+    if info is None:
+        raise FileNotFoundError(f"ZIP 内に見つかりません: {inner_path}")
+    reasons = []
+    if info.file_size > MAX_ZIP_FILE_SIZE:
+        reasons.append(ZIP_WARN_FILE_SIZE)
+    free_space = None
+    if dest_dir is not None:
+        free_space = shutil.disk_usage(dest_dir).free
+        if info.file_size > free_space:
+            reasons.append(ZIP_WARN_FREE_SPACE)
+    return ZipAssessment(
+        archive=archive,
+        display_name=parts[-1],
+        archive_size=info.compress_size,
+        entry_count=1,
+        total_size=info.file_size,
+        largest_name=info.filename,
+        largest_size=info.file_size,
+        ratio=info.file_size / info.compress_size if info.compress_size > 0 else 0.0,
+        reasons=reasons,
+        free_space=free_space,
+    )
+
+
+def _check_zip_extract_limits(infos: list, dest_dir: str, allow_oversize: bool = False) -> int:
     """ZIP 展開前の安全チェックを行い、申告された展開後合計サイズを返す。
 
-    項目数・1 項目あたりのサイズ・合計サイズが上限を超える場合、または
-    申告サイズの合計が展開先ドライブの空き容量を超える場合は、
-    何も書き込まずに ValueError を送出する。
+    allow_oversize が False のときは、項目数・1 項目あたりのサイズ・
+    合計サイズが上限を超える場合に ValueError を送出する。
+    True のとき (ユーザーが警告ダイアログで了承済み) は上限チェックを
+    スキップするが、申告サイズの合計が展開先ドライブの空き容量を
+    超える場合は、どちらでも何も書き込まずに ValueError を送出する。
     """
-    if len(infos) > MAX_ZIP_ENTRIES:
-        raise ValueError(
-            f"ZIP 内の項目数が上限を超えています ({len(infos)} 件 > {MAX_ZIP_ENTRIES} 件)"
-        )
-    for info in infos:
-        if info.file_size > MAX_ZIP_FILE_SIZE:
-            raise ValueError(
-                "ZIP 内の項目の展開後サイズが上限を超えています "
-                f"({info.filename}: {format_size(info.file_size)} > 上限 {format_size(MAX_ZIP_FILE_SIZE)})"
-            )
     total = sum(info.file_size for info in infos)
-    if total > MAX_ZIP_TOTAL_SIZE:
-        raise ValueError(
-            "ZIP の展開後合計サイズが上限を超えています "
-            f"({format_size(total)} > 上限 {format_size(MAX_ZIP_TOTAL_SIZE)})"
-        )
+    if not allow_oversize:
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValueError(
+                f"ZIP 内の項目数が上限を超えています ({len(infos)} 件 > {MAX_ZIP_ENTRIES} 件)"
+            )
+        for info in infos:
+            if info.file_size > MAX_ZIP_FILE_SIZE:
+                raise ValueError(
+                    "ZIP 内の項目の展開後サイズが上限を超えています "
+                    f"({info.filename}: {format_size(info.file_size)} > 上限 {format_size(MAX_ZIP_FILE_SIZE)})"
+                )
+        if total > MAX_ZIP_TOTAL_SIZE:
+            raise ValueError(
+                "ZIP の展開後合計サイズが上限を超えています "
+                f"({format_size(total)} > 上限 {format_size(MAX_ZIP_TOTAL_SIZE)})"
+            )
     free = shutil.disk_usage(dest_dir).free
     if total > free:
         raise ValueError(
@@ -639,6 +766,7 @@ def extract_zip(
     dest_dir: str,
     progress: Optional[ProgressCallback] = None,
     is_cancelled: Optional[CancelCallback] = None,
+    allow_oversize: bool = False,
 ) -> list:
     """ZIP を dest_dir へ展開し、展開したトップレベル項目のパスのリストを返す。
 
@@ -646,6 +774,9 @@ def extract_zip(
     展開しない。展開先の中にシンボリックリンクがある場合も、そのリンクを経由して
     外へ書き込む項目は展開しない (実パスで確認する)。
     項目数・展開後サイズには安全上限があり、超過する ZIP は展開しない。
+    allow_oversize=True のときは上限チェックをスキップする (警告ダイアログで
+    ユーザーが了承した場合用)。空き容量チェックと、展開中に実際に書き出した
+    バイト数の監視は allow_oversize でも常に有効。
 
     展開はステージング方式で行う: まず dest_dir 内の一時フォルダへ全部を展開し
     (この時点で CRC 検証まで完了する)、全部成功したら各ファイルを os.replace()
@@ -663,7 +794,7 @@ def extract_zip(
     seen_top: set = set()
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
-        total = _check_zip_extract_limits(infos, dest_abs)
+        total = _check_zip_extract_limits(infos, dest_abs, allow_oversize)
         done = 0
         written_total = 0
         staging = tempfile.mkdtemp(prefix=".ngf-extract-", dir=dest_abs)
@@ -801,13 +932,20 @@ def list_zip_entries(archive: str, inner_dir: str = "") -> list:
     return sorted(found.values(), key=lambda e: (not e.is_dir, e.name.casefold()))
 
 
-def extract_zip_entry(archive: str, inner_path: str, dest_dir: Optional[str] = None) -> str:
+def extract_zip_entry(
+    archive: str,
+    inner_path: str,
+    dest_dir: Optional[str] = None,
+    allow_oversize: bool = False,
+) -> str:
     """ZIP 内のファイル1つを dest_dir へ展開し、そのパスを返す。
 
     dest_dir を省略すると一時フォルダを新しく作る (アーカイブ表示から開く用)。
     ZIP 内パスが dest_dir の外を指す場合は展開しない (Zip Slip 対策)。
     展開先の中のシンボリックリンクを経由して外へ書き込む場合も展開しない。
-    項目の申告サイズが上限 (MAX_ZIP_FILE_SIZE) を超える場合も展開しない。
+    項目の申告サイズが上限 (MAX_ZIP_FILE_SIZE) を超える場合も展開しない
+    (allow_oversize=True のときは上限チェックをスキップする。空き容量
+    チェックと申告サイズの監視は常に有効)。
 
     展開先と同じフォルダの一時ファイルへ展開し、最後まで読み切れた
     (CRC 検証が成功した) 場合だけ os.replace() で本来のファイルに
@@ -836,10 +974,16 @@ def extract_zip_entry(archive: str, inner_path: str, dest_dir: Optional[str] = N
                 break
         if info is None:
             raise FileNotFoundError(f"ZIP 内に見つかりません: {inner_path}")
-        if info.file_size > MAX_ZIP_FILE_SIZE:
+        if not allow_oversize and info.file_size > MAX_ZIP_FILE_SIZE:
             raise ValueError(
                 "項目の展開後サイズが上限を超えています "
                 f"({format_size(info.file_size)} > 上限 {format_size(MAX_ZIP_FILE_SIZE)})"
+            )
+        free = shutil.disk_usage(dest_abs).free
+        if info.file_size > free:
+            raise ValueError(
+                "展開後のサイズが展開先の空き容量を超えています "
+                f"(展開後サイズ: {format_size(info.file_size)} / 空き容量: {format_size(free)})"
             )
         parent_dir = os.path.dirname(target)
         os.makedirs(parent_dir, exist_ok=True)

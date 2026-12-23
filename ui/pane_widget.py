@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 from PySide6.QtCore import (
     QByteArray,
@@ -62,6 +63,14 @@ from core.size_worker import FolderSizeWorker
 from ui.batch_rename_dialog import BatchRenameDialog
 from ui.hash_dialog import HashDialog
 from ui.quick_look_dialog import QuickLookDialog
+from ui.zip_warning_dialog import (
+    RESULT_CANCEL,
+    RESULT_EXTRACT,
+    RESULT_PREVIEW,
+    ZipWarningDialog,
+    is_zip_warning_suppressed,
+    remember_zip_warning,
+)
 
 # ----------------------------------------------------------------------
 # 定数
@@ -965,12 +974,21 @@ class ArchiveWorker(QThread):
     progressed = Signal(int)  # 全体の進捗 (0-100 %)
     done = Signal(object)  # (成功したか, 圧縮先パス or 展開した項目リスト or エラー文字列)
 
-    def __init__(self, kind: str, paths: list, dest_dir: str, archive: str = "", parent=None):
+    def __init__(
+        self,
+        kind: str,
+        paths: list,
+        dest_dir: str,
+        archive: str = "",
+        parent=None,
+        allow_oversize: bool = False,
+    ):
         super().__init__(parent)
         self.kind = kind  # "compress" | "extract"
         self.paths = list(paths)
         self.dest_dir = dest_dir
         self.archive = archive
+        self.allow_oversize = allow_oversize
         self._cancelled = False
 
     def cancel(self):
@@ -989,7 +1007,11 @@ class ArchiveWorker(QThread):
                 )
             else:
                 result = file_ops.extract_zip(
-                    self.archive, self.dest_dir, progress=progress, is_cancelled=is_cancelled
+                    self.archive,
+                    self.dest_dir,
+                    progress=progress,
+                    is_cancelled=is_cancelled,
+                    allow_oversize=self.allow_oversize,
                 )
         except file_ops.OperationCancelled:
             self.done.emit((False, "キャンセルされました"))
@@ -1659,8 +1681,36 @@ class PaneWidget(QWidget):
 
     def _open_archive_entry(self, archive: str, inner: str):
         """アーカイブ内のファイルを1つだけ展開して、関連付けられたアプリで開く。"""
+        allow_oversize = False
         try:
-            extracted = file_ops.extract_zip_entry(archive, inner)
+            assessment = file_ops.evaluate_zip_entry(
+                archive, inner, tempfile.gettempdir()
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"ファイルを開けませんでした:\n{exc}")
+            return
+        if assessment.needs_warning:
+            if is_zip_warning_suppressed(archive, inner) and not assessment.exceeds_free_space:
+                allow_oversize = True
+            else:
+                dialog = ZipWarningDialog(
+                    assessment,
+                    tempfile.gettempdir(),
+                    self,
+                    show_preview=False,
+                    proceed_label="開く",
+                )
+                dialog.exec()
+                if dialog.result_action != RESULT_EXTRACT:
+                    self.set_status("開くのを中止しました")
+                    return
+                if dialog.remember_requested:
+                    remember_zip_warning(archive, inner)
+                allow_oversize = True
+        try:
+            extracted = file_ops.extract_zip_entry(
+                archive, inner, allow_oversize=allow_oversize
+            )
         except Exception as exc:  # noqa: BLE001
             self._warn(f"ファイルを開けませんでした:\n{exc}")
             return
@@ -1997,7 +2047,7 @@ class PaneWidget(QWidget):
         if not dest_dir or not os.path.isdir(dest_dir):
             self._warn("展開先のフォルダが有効ではありません。")
             return
-        self._run_archive("extract", [], dest_dir, archive=archive)
+        self._extract_with_warning_check(archive, dest_dir)
 
     def extract_zip_archive(self, archive: str):
         """ZIP を表示中のフォルダへ展開する。"""
@@ -2005,9 +2055,49 @@ class PaneWidget(QWidget):
         if not dest_dir or not os.path.isdir(dest_dir):
             self._warn("展開先のフォルダが有効ではありません。（PCドライブ一覧では展開できません）")
             return
-        self._run_archive("extract", [], dest_dir, archive=archive)
+        self._extract_with_warning_check(archive, dest_dir)
 
-    def _run_archive(self, kind: str, paths: list, dest_dir: str, archive: str = ""):
+    def _extract_with_warning_check(self, archive: str, dest_dir: str):
+        """警告が必要な ZIP なら確認ダイアログを出してから展開する。
+
+        通常の ZIP では何も聞かずにそのまま展開する。
+        """
+        if self._archive_worker is not None or self._worker is not None:
+            self.set_status("別の処理が実行中です。完了までお待ちください。")
+            return
+        try:
+            assessment = file_ops.evaluate_zip_archive(archive, dest_dir)
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"ZIP を開けませんでした:\n{exc}")
+            return
+        allow_oversize = False
+        if assessment.needs_warning:
+            if is_zip_warning_suppressed(archive) and not assessment.exceeds_free_space:
+                allow_oversize = True
+            else:
+                dialog = ZipWarningDialog(assessment, dest_dir, self)
+                dialog.exec()
+                if dialog.result_action == RESULT_PREVIEW:
+                    self._open_archive(archive)
+                    return
+                if dialog.result_action != RESULT_EXTRACT:
+                    self.set_status("展開を中止しました")
+                    return
+                if dialog.remember_requested:
+                    remember_zip_warning(archive)
+                allow_oversize = True
+        self._run_archive(
+            "extract", [], dest_dir, archive=archive, allow_oversize=allow_oversize
+        )
+
+    def _run_archive(
+        self,
+        kind: str,
+        paths: list,
+        dest_dir: str,
+        archive: str = "",
+        allow_oversize: bool = False,
+    ):
         if self._archive_worker is not None:
             self.set_status("別の ZIP 処理が実行中です。完了までお待ちください。")
             return
@@ -2025,7 +2115,9 @@ class PaneWidget(QWidget):
         progress.setAutoReset(False)
         progress.setValue(0)
 
-        worker = ArchiveWorker(kind, paths, dest_dir, archive, self)
+        worker = ArchiveWorker(
+            kind, paths, dest_dir, archive, self, allow_oversize=allow_oversize
+        )
         worker.progressed.connect(progress.setValue)
         worker.done.connect(self._on_archive_finished)
         progress.canceled.connect(worker.cancel)
