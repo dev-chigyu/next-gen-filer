@@ -86,17 +86,23 @@ class SearchDialog(QDialog):
         if not keyword:
             return
 
-        if self.worker and self.worker.isRunning():
-            self.worker.stop()
-            self.worker.wait()
+        self._stop_worker()
 
         self.table.setRowCount(0)
         self.status_label.setText("検索中...")
 
         self.worker = SearchWorker(self.search_root, keyword)
         self.worker.found_file.connect(self.add_result_row)
-        self.worker.finished.connect(lambda: self.status_label.setText("検索完了"))
+        self.worker.finished.connect(self._on_worker_finished)
         self.worker.start()
+
+    def _on_worker_finished(self):
+        worker = self.sender()
+        if worker is self.worker:
+            self.worker = None
+            self.status_label.setText("検索完了")
+        if worker is not None:
+            worker.deleteLater()
 
     def add_result_row(self, path, size, date):
         row = self.table.rowCount()
@@ -117,9 +123,25 @@ class SearchDialog(QDialog):
                     pass
 
     def _stop_worker(self):
-        if self.worker and self.worker.isRunning():
-            self.worker.stop()
-            self.worker.wait()
+        # UI を待たせない。終了通知 (finished) を受けてから破棄するので、
+        # 遅いフォルダで検索が長引いても実行中スレッドの破棄にならない
+        worker = self.worker
+        self.worker = None
+        if worker is None:
+            return
+        try:
+            worker.found_file.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            worker.finished.disconnect(self._on_worker_finished)
+        except (RuntimeError, TypeError):
+            pass
+        worker.stop()
+        if worker.isRunning():
+            worker.finished.connect(worker.deleteLater)
+        else:
+            worker.deleteLater()
 
     def reject(self):
         # Esc では closeEvent が呼ばれないため、ここでも後片付けする

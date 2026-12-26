@@ -159,11 +159,23 @@ class HashDialog(QDialog):
         worker.start()
 
     def _stop_worker(self):
+        # UI を待たせない。終了通知 (finished) を受けてから破棄する。
+        # ダイアログが先に閉じても実行中スレッドが破棄されないよう、
+        # 親から切り離してから終了を待たずに手放す
         worker = self._worker
         self._worker = None
-        if worker is not None:
-            worker.cancel()
-            worker.wait()
+        if worker is None:
+            return
+        for signal in (worker.progressed, worker.done, worker.failed):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        worker.cancel()
+        worker.setParent(None)
+        if worker.isRunning():
+            worker.finished.connect(worker.deleteLater)
+        else:
             worker.deleteLater()
 
     def _cancel_calculation(self):

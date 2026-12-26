@@ -525,8 +525,9 @@ class InteractiveTableView(QTableView):
         index = self.indexAt(pos)
         menu = QMenu(self)
 
-        def add(text, slot):
+        def add(text, slot, enabled=True):
             action = QAction(text, menu)
+            action.setEnabled(enabled)
             action.triggered.connect(lambda _checked=False: slot())
             menu.addAction(action)
 
@@ -564,8 +565,10 @@ class InteractiveTableView(QTableView):
             add("📋貼り付け (Ctrl+V)", pane.paste_items)
             menu.addSeparator()
 
-            add("反対ペインへコピー (F5)", pane.copy_items)
-            add("反対ペインへ移動 (F6)", pane.move_items)
+            # 1ペイン表示中は宛先が見えないため無効にする
+            transfer_enabled = not pane.is_single_pane()
+            add("反対ペインへコピー (F5)", pane.copy_items, enabled=transfer_enabled)
+            add("反対ペインへ移動 (F6)", pane.move_items, enabled=transfer_enabled)
             menu.addSeparator()
 
             if file_ops.TRASH_AVAILABLE:
@@ -1133,6 +1136,7 @@ class ArchiveWorker(QThread):
         archive: str = "",
         parent=None,
         allow_oversize: bool = False,
+        on_conflict: str = file_ops.ZIP_CONFLICT_SKIP,
     ):
         super().__init__(parent)
         self.kind = kind  # "compress" | "extract"
@@ -1140,6 +1144,7 @@ class ArchiveWorker(QThread):
         self.dest_dir = dest_dir
         self.archive = archive
         self.allow_oversize = allow_oversize
+        self.on_conflict = on_conflict
         self._cancelled = False
 
     def cancel(self):
@@ -1163,6 +1168,7 @@ class ArchiveWorker(QThread):
                     progress=progress,
                     is_cancelled=is_cancelled,
                     allow_oversize=self.allow_oversize,
+                    on_conflict=self.on_conflict,
                 )
         except file_ops.OperationCancelled:
             self.done.emit((False, "キャンセルされました"))
@@ -1279,6 +1285,7 @@ class PaneWidget(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)  # アクティブ表示の枠線を有効にする
         self.opposite_pane: "PaneWidget | None" = None
+        self._single_pane_checker = None  # MainWindow が設定する (1ペイン表示中か)
         self._worker: "FileOperationWorker | None" = None
         self._progress: "QProgressDialog | None" = None
         self._operation = ("", "", False)  # (種類, 宛先, 終了後にクリップボードを空にするか)
@@ -1460,6 +1467,13 @@ class PaneWidget(QWidget):
     def set_opposite_pane(self, pane: "PaneWidget"):
         """F5 / F6 の宛先になる反対側のペインを設定する（MainWindow が呼ぶ）"""
         self.opposite_pane = pane
+
+    def set_single_pane_checker(self, checker):
+        """1ペイン表示中かどうかを返す関数を設定する（MainWindow が呼ぶ）"""
+        self._single_pane_checker = checker
+
+    def is_single_pane(self) -> bool:
+        return bool(self._single_pane_checker and self._single_pane_checker())
 
     def set_pane_id(self, pane_id: str):
         """QSettings の保存先を分ける ID を設定する（MainWindow が呼ぶ）"""
@@ -1831,9 +1845,20 @@ class PaneWidget(QWidget):
     def _stop_folder_search(self):
         worker = self._folder_search_worker
         self._folder_search_worker = None
-        if worker is not None:
-            worker.cancel()
-            worker.wait(2000)
+        if worker is None:
+            return
+        # UI を待たせない。遅い共有フォルダ等で検索スレッドがすぐ終わらなくても、
+        # 終了通知 (finished) を受けてから破棄するので、実行中のスレッドを
+        # 破棄してクラッシュすることはない
+        for signal in (worker.found, worker.done):
+            try:
+                signal.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        worker.cancel()
+        if worker.isRunning():
+            worker.finished.connect(worker.deleteLater)
+        else:
             worker.deleteLater()
 
     def _on_folder_search_entered(self):
@@ -1860,11 +1885,15 @@ class PaneWidget(QWidget):
         tab.view.setFocus()
 
     def _on_folder_search_found(self, path, is_dir, size, modified):
+        if self.sender() is not self._folder_search_worker:
+            return  # 中止した古い検索の結果は混ぜない
         tab = self._folder_search_tab
         if tab is not None and self.tab_widget.indexOf(tab) >= 0:
             tab.add_search_result(path, is_dir, size, modified)
 
     def _on_folder_search_done(self, count, truncated):
+        if self.sender() is not self._folder_search_worker:
+            return
         tab = self._folder_search_tab
         if tab is None or not tab.in_search_results:
             return
@@ -2343,8 +2372,45 @@ class PaneWidget(QWidget):
                 if dialog.remember_requested:
                     remember_zip_warning(archive)
                 allow_oversize = True
+        # 同名の既存項目がある場合だけ、置き換えるか確認する
+        # (衝突が無ければ従来通り何も聞かずに展開する)
+        on_conflict = file_ops.ZIP_CONFLICT_SKIP
+        try:
+            conflicts = file_ops.find_zip_extract_conflicts(archive, dest_dir)
+        except Exception:  # noqa: BLE001 - 確認できなければ安全側 (スキップ) で進む
+            conflicts = []
+        if conflicts:
+            listing = "\n".join(f"  ・{name}" for name in conflicts[:5])
+            if len(conflicts) > 5:
+                listing += f"\n  …ほか {len(conflicts) - 5} 件"
+            box = QMessageBox(
+                QMessageBox.Question,
+                "同名の項目があります",
+                f"展開先に同名の項目が {len(conflicts)} 件あります。\n"
+                f"どうしますか？\n\n{listing}",
+                QMessageBox.NoButton,
+                self,
+            )
+            replace_btn = box.addButton("置き換える", QMessageBox.AcceptRole)
+            skip_btn = box.addButton("スキップして展開", QMessageBox.ActionRole)
+            box.addButton("中止", QMessageBox.RejectRole)
+            box.setDefaultButton(skip_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is replace_btn:
+                on_conflict = file_ops.ZIP_CONFLICT_OVERWRITE
+            elif clicked is skip_btn:
+                on_conflict = file_ops.ZIP_CONFLICT_SKIP
+            else:
+                self.set_status("展開を中止しました")
+                return
         self._run_archive(
-            "extract", [], dest_dir, archive=archive, allow_oversize=allow_oversize
+            "extract",
+            [],
+            dest_dir,
+            archive=archive,
+            allow_oversize=allow_oversize,
+            on_conflict=on_conflict,
         )
 
     def _run_archive(
@@ -2354,6 +2420,7 @@ class PaneWidget(QWidget):
         dest_dir: str,
         archive: str = "",
         allow_oversize: bool = False,
+        on_conflict: str = file_ops.ZIP_CONFLICT_SKIP,
     ):
         if self._archive_worker is not None:
             self.set_status("別の ZIP 処理が実行中です。完了までお待ちください。")
@@ -2373,7 +2440,13 @@ class PaneWidget(QWidget):
         progress.setValue(0)
 
         worker = ArchiveWorker(
-            kind, paths, dest_dir, archive, self, allow_oversize=allow_oversize
+            kind,
+            paths,
+            dest_dir,
+            archive,
+            self,
+            allow_oversize=allow_oversize,
+            on_conflict=on_conflict,
         )
         worker.progressed.connect(progress.setValue)
         worker.done.connect(self._on_archive_finished)
@@ -2416,6 +2489,13 @@ class PaneWidget(QWidget):
         self._transfer_to_opposite("move")
 
     def _transfer_to_opposite(self, kind: str):
+        if self.is_single_pane():
+            # 宛先の右ペインが見えないまま転送しない
+            self._warn(
+                "1ペイン表示中は反対ペインへのコピー / 移動はできません。\n"
+                "2ペイン表示に戻してから操作してください (Ctrl+Shift+P)。"
+            )
+            return
         if self._block_in_archive():
             return
         tab = self.current_tab()
@@ -2507,6 +2587,27 @@ class PaneWidget(QWidget):
 
         label = OPERATION_LABELS[kind]
 
+        if kind == "move":
+            # NTFS の付随データがある項目は、移動先によっては保持できない。
+            # コピーは試みるが、元が消える操作なので先に確認する
+            ads_items = file_ops.find_items_with_named_streams(paths)
+            if ads_items:
+                listing = self._describe_paths(ads_items)
+                reply = QMessageBox.question(
+                    self,
+                    "付随データのある項目があります",
+                    f"選択した項目のうち {len(ads_items)} 件に、ファイル本体以外の"
+                    "付随データが付いています。\n"
+                    "付随データも一緒にコピーしますが、移動先のドライブによっては"
+                    "保持できない場合があります。\n"
+                    f"このまま移動しますか？\n\n{listing}",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    self.set_status("移動をキャンセルしました")
+                    return
+
         on_conflict = file_ops.CONFLICT_RENAME
         if kind in ("copy", "move") and dest_dir:
             on_conflict = self._ask_conflict_policy(paths, dest_dir)
@@ -2597,6 +2698,12 @@ class PaneWidget(QWidget):
         self._worker = self._progress = None
         archive_worker, archive_progress = self._archive_worker, self._archive_progress
         self._archive_worker = self._archive_progress = None
+        folder_search = self._folder_search_worker
+        self._folder_search_worker = None
+        if folder_search is not None:
+            folder_search.cancel()
+            folder_search.wait()
+            folder_search.deleteLater()
         for w, p in ((worker, progress), (archive_worker, archive_progress)):
             if p is not None:
                 p.hide()

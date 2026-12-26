@@ -151,6 +151,9 @@ class MainWindow(QMainWindow):
         # F5 / F6 の宛先として、お互いを教えておく
         self.left_pane.set_opposite_pane(self.right_pane)
         self.right_pane.set_opposite_pane(self.left_pane)
+        # 1ペイン表示中は F5 / F6 (反対ペインへの転送) を無効にするため
+        self.left_pane.set_single_pane_checker(lambda: self._single_pane)
+        self.right_pane.set_single_pane_checker(lambda: self._single_pane)
         # QSettings の保存先を分けるための ID
         self.left_pane.set_pane_id("left")
         self.right_pane.set_pane_id("right")

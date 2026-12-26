@@ -53,6 +53,10 @@ CONFLICT_OVERWRITE = "overwrite"  # 既存の項目を置き換える
 CONFLICT_SKIP = "skip"            # この項目をスキップする
 CONFLICT_MERGE = "merge"          # フォルダ同士は中身を統合する (それ以外は置き換え)
 
+# ZIP 展開で同名の既存項目がある場合の扱い (extract_zip の on_conflict)
+ZIP_CONFLICT_SKIP = "skip"            # 既存項目を残し、その項目を展開しない (既定・安全側)
+ZIP_CONFLICT_OVERWRITE = "overwrite"  # 既存項目を置き換える (UI で確認済みの場合用)
+
 
 @dataclass
 class OperationResult:
@@ -219,6 +223,143 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
+# ----------------------------------------------------------------------
+# NTFS の付随データ (名前付きデータストリーム / ADS)
+# ----------------------------------------------------------------------
+def list_named_streams(path: str) -> list:
+    """ファイルの名前付きデータストリーム名 (":名前:$DATA") のリストを返す。
+
+    Windows (NTFS) 以外では常に空リスト。本体のストリーム ("::$DATA") は含めない。
+    ストリームに対応していないファイルシステムでも空リストを返す。
+    """
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class _FindStreamData(ctypes.Structure):
+        _fields_ = [
+            ("StreamSize", ctypes.c_longlong),
+            ("cStreamName", wintypes.WCHAR * 296),  # MAX_PATH + 36
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.FindFirstStreamW.restype = wintypes.HANDLE
+    kernel32.FindFirstStreamW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_FindStreamData), wintypes.DWORD,
+    ]
+    kernel32.FindNextStreamW.restype = wintypes.BOOL
+    kernel32.FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_FindStreamData)]
+    kernel32.FindClose.argtypes = [wintypes.HANDLE]
+
+    data = _FindStreamData()
+    handle = kernel32.FindFirstStreamW(path, 0, ctypes.byref(data), 0)
+    if handle == wintypes.HANDLE(-1).value or handle is None:
+        error = ctypes.get_last_error()
+        # 38 = ERROR_HANDLE_EOF (ストリーム無し)、1 / 50 = 未対応ファイルシステム
+        if error in (1, 38, 50):
+            return []
+        raise OSError(error, f"付随データを確認できませんでした: {path}")
+    names = []
+    try:
+        while True:
+            name = data.cStreamName
+            if name and name != "::$DATA":
+                names.append(name)
+            if not kernel32.FindNextStreamW(handle, ctypes.byref(data)):
+                break
+    finally:
+        kernel32.FindClose(handle)
+    return names
+
+
+def _copy_named_streams(src: str, dest: str) -> None:
+    """src の名前付きデータストリームを dest へコピーする (Windows のみ実働)。
+
+    保持できない場合は黙って落とさず OSError にする。呼び出し側は一時ファイル
+    へのコピー中なので、失敗しても既存の宛先と移動元は無事に残る。
+    """
+    for name in list_named_streams(src):
+        try:
+            with open(src + name, "rb") as inp, open(dest + name, "wb") as out:
+                shutil.copyfileobj(inp, out, COPY_CHUNK_SIZE)
+        except OSError as exc:
+            raise OSError(
+                "ファイルの付随データをコピーできませんでした"
+                f"（移動先が対応していない可能性があります）: {src}"
+            ) from exc
+
+
+def find_items_with_named_streams(paths) -> list:
+    """paths (フォルダは再帰) の中で付随データを持つファイルのリストを返す。
+
+    Windows 以外では常に空リスト。移動前に UI が確認を出すために使う。
+    """
+    if os.name != "nt":
+        return []
+    found = []
+    for path in paths:
+        if os.path.isdir(path) and not os.path.islink(path):
+            candidates = (
+                os.path.join(dirpath, name)
+                for dirpath, _dirs, files in os.walk(path)
+                for name in files
+            )
+        else:
+            candidates = iter([path])
+        for candidate in candidates:
+            try:
+                if list_named_streams(candidate):
+                    found.append(candidate)
+            except OSError:
+                continue
+    return found
+
+
+def _staging_path(dest_dir: str) -> str:
+    """dest_dir 内でまだ存在しない一時パスを返す (差し替え前の置き場所)。"""
+    fd, path = tempfile.mkstemp(dir=dest_dir, prefix=".ngf-stage-")
+    os.close(fd)
+    os.remove(path)
+    return path
+
+
+def _remove_any(path: str) -> None:
+    """ファイル / フォルダ / リンクを消す。無ければ何もしない。"""
+    if not os.path.lexists(path):
+        return
+    if os.path.isdir(path) and not os.path.islink(path):
+        _rmtree(path)
+    else:
+        _remove_file(path)
+
+
+def _swap_into_place(staged: str, dest: str) -> None:
+    """完成した staged を dest の位置へ差し替える。
+
+    既存の dest がある場合は先に退避し、差し替えに失敗したら退避を戻す。
+    成功したら退避した旧 dest を消す。つまり、どの時点で失敗しても
+    既存の dest が消えたままにはならない。
+    """
+    if not os.path.lexists(dest):
+        os.rename(staged, dest)
+        return
+    backup = _staging_path(os.path.dirname(os.path.abspath(dest)))
+    os.rename(dest, backup)
+    try:
+        os.rename(staged, dest)
+    except BaseException:
+        try:
+            os.rename(backup, dest)
+        except OSError:
+            pass  # 戻せない場合は退避が残る (データ自体は消えていない)
+        raise
+    try:
+        _remove_any(backup)
+    except OSError:
+        pass  # 差し替え自体は完了。旧項目の残骸は手動で消せる
+
+
 def _copy_file_chunked(
     src: str,
     dest: str,
@@ -250,6 +391,7 @@ def _copy_file_chunked(
             out.flush()
             os.fsync(out.fileno())
         shutil.copystat(src, tmp_path)
+        _copy_named_streams(src, tmp_path)
         os.replace(tmp_path, dest)
     except BaseException:
         _remove_quietly(tmp_path)
@@ -357,11 +499,9 @@ def _resolve_dest(src: str, dest_dir: str, on_conflict: str):
     ):
         return dest, True
     if on_conflict in (CONFLICT_OVERWRITE, CONFLICT_MERGE):
-        # マージできない組み合わせ (ファイル同士・種類が違う) は置き換えとして扱う
-        if os.path.isdir(dest) and not os.path.islink(dest):
-            _rmtree(dest)
-        else:
-            _remove_file(dest)
+        # マージできない組み合わせ (ファイル同士・種類が違う) は置き換えとして扱う。
+        # ここでは既存の dest を消さない。コピーが完成してから _swap_into_place
+        # で差し替えるので、中断・失敗しても既存の dest が残る。
         return dest, False
     return unique_path(dest), False
 
@@ -387,12 +527,28 @@ def copy_item(
         raise ValueError("フォルダを自分自身の中にはコピーできません")
 
     dest, merging = _resolve_dest(src, dest_dir, on_conflict)
-    if os.path.isdir(src) and not os.path.islink(src):
-        _copy_tree_chunked(src, dest, progress, is_cancelled, merge=merging)
-    elif os.path.islink(src):
-        shutil.copy2(src, dest, follow_symlinks=False)
-    else:
-        _copy_file_chunked(src, dest, progress, is_cancelled)
+    if merging:
+        # フォルダ統合は既存の dest の中へ直接コピーする (中のファイルは
+        # 一時ファイル経由で1つずつ原子的に置き換わる)
+        _copy_tree_chunked(src, dest, progress, is_cancelled, merge=True)
+        return dest
+    # 一時領域へコピーを完成させてから差し替える。中断・失敗時は
+    # 既存の dest (置換対象) がそのまま残る
+    staged = _staging_path(dest_dir)
+    try:
+        if os.path.isdir(src) and not os.path.islink(src):
+            _copy_tree_chunked(src, staged, progress, is_cancelled)
+        elif os.path.islink(src):
+            shutil.copy2(src, staged, follow_symlinks=False)
+        else:
+            _copy_file_chunked(src, staged, progress, is_cancelled)
+    except BaseException:
+        try:
+            _remove_any(staged)
+        except OSError:
+            pass
+        raise
+    _swap_into_place(staged, dest)
     return dest
 
 
@@ -425,20 +581,36 @@ def move_item(
         same_device = os.stat(src).st_dev == os.stat(dest_dir).st_dev
     except OSError:
         same_device = False
-    if same_device and not merging:
-        shutil.move(src, dest)
+    if merging:
+        # フォルダ統合は既存の dest の中へ直接コピーしてから元を消す
+        _copy_tree_chunked(src, dest, progress, is_cancelled, merge=True)
+        _rmtree(src)
+        return dest
+    if same_device:
+        # 名前の付け替えだけ。置換対象がある場合は退避してから差し替えるので、
+        # 失敗しても既存の dest と移動元の両方が残る
+        _check_cancelled(is_cancelled)
+        _swap_into_place(src, dest)
         return dest
 
-    # 別ドライブ間 (とフォルダのマージ): コピーが完了してから元を消す
-    if os.path.isdir(src) and not os.path.islink(src):
-        _copy_tree_chunked(src, dest, progress, is_cancelled, merge=merging)
-        _rmtree(src)
-    elif os.path.islink(src):
-        shutil.copy2(src, dest, follow_symlinks=False)
-        _remove_file(src)
-    else:
-        _copy_file_chunked(src, dest, progress, is_cancelled)
-        _remove_file(src)
+    # 別ドライブ間: 一時領域へコピーを完成させ、差し替えてから元を消す。
+    # 中断・失敗時は既存の dest も移動元もそのまま残る
+    staged = _staging_path(dest_dir)
+    try:
+        if os.path.isdir(src) and not os.path.islink(src):
+            _copy_tree_chunked(src, staged, progress, is_cancelled)
+        elif os.path.islink(src):
+            shutil.copy2(src, staged, follow_symlinks=False)
+        else:
+            _copy_file_chunked(src, staged, progress, is_cancelled)
+    except BaseException:
+        try:
+            _remove_any(staged)
+        except OSError:
+            pass
+        raise
+    _swap_into_place(staged, dest)
+    _remove_any(src)
     return dest
 
 
@@ -761,16 +933,57 @@ def _copy_zip_entry(inp, out, max_bytes: int, is_cancelled: Optional[CancelCallb
     return written
 
 
+def find_zip_extract_conflicts(archive: str, dest_dir: str) -> list:
+    """展開先に同名の既存項目がある ZIP 内項目の相対パス ("a/b.txt") を返す。
+
+    フォルダ項目と既存フォルダの重なりは衝突とみなさない (中身を統合する)。
+    種類が違う重なり (ファイルとフォルダ) や、途中のフォルダの位置に
+    既存ファイルがある場合は衝突に含める。展開はしない。
+    UI が展開前に確認ダイアログを出すかどうか決めるために使う。
+    """
+    _require_exists(archive)
+    dest_abs = os.path.abspath(dest_dir)
+    conflicts = []
+    seen = set()
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            parts = _zip_entry_parts(info.filename)
+            if not parts:
+                continue
+            rel = "/".join(parts)
+            if rel in seen:
+                continue
+            target = os.path.join(dest_abs, *parts)
+            conflict = False
+            # 途中のフォルダの位置にファイル等があると、その下は展開できない
+            for i in range(1, len(parts)):
+                ancestor = os.path.join(dest_abs, *parts[:i])
+                if os.path.lexists(ancestor) and not os.path.isdir(ancestor):
+                    conflict = True
+                    break
+            if not conflict and os.path.lexists(target):
+                if not (info.is_dir() and os.path.isdir(target) and not os.path.islink(target)):
+                    conflict = True
+            if conflict:
+                seen.add(rel)
+                conflicts.append(rel)
+    return conflicts
+
+
 def extract_zip(
     archive: str,
     dest_dir: str,
     progress: Optional[ProgressCallback] = None,
     is_cancelled: Optional[CancelCallback] = None,
     allow_oversize: bool = False,
+    on_conflict: str = ZIP_CONFLICT_SKIP,
 ) -> list:
     """ZIP を dest_dir へ展開し、展開したトップレベル項目のパスのリストを返す。
 
-    既存のファイルは上書きする。ZIP 内のパスが dest_dir の外を指す項目 (Zip Slip) は
+    同名の既存項目がある場合の扱いは on_conflict で選ぶ。既定は
+    ZIP_CONFLICT_SKIP で、既存項目を残してその項目を展開しない (安全側)。
+    ZIP_CONFLICT_OVERWRITE のときだけ置き換える (UI で確認済みの場合用)。
+    ZIP 内のパスが dest_dir の外を指す項目 (Zip Slip) は
     展開しない。展開先の中にシンボリックリンクがある場合も、そのリンクを経由して
     外へ書き込む項目は展開しない (実パスで確認する)。
     項目数・展開後サイズには安全上限があり、超過する ZIP は展開しない。
@@ -785,6 +998,8 @@ def extract_zip(
     移し替え済みのファイルが残ることがある。
     """
     _require_exists(archive)
+    if on_conflict not in (ZIP_CONFLICT_SKIP, ZIP_CONFLICT_OVERWRITE):
+        raise ValueError(f"不正な on_conflict です: {on_conflict}")
     if not os.path.isdir(dest_dir):
         raise FileNotFoundError(f"展開先のフォルダが見つかりません: {dest_dir}")
     dest_abs = os.path.abspath(dest_dir)
@@ -841,15 +1056,32 @@ def extract_zip(
                 if progress is not None:
                     progress(done, total)
             # 全部の展開と検証が成功したので、本来の場所へ移す
+            blocked_dirs = []  # スキップしたフォルダ (同名ファイルがある等)
             for dir_path in staged_dirs:
+                if os.path.lexists(dir_path) and not os.path.isdir(dir_path):
+                    if on_conflict == ZIP_CONFLICT_SKIP:
+                        blocked_dirs.append(dir_path)
+                        continue
+                    _remove_any(dir_path)  # 全項目の展開が済んでいるので安全
                 os.makedirs(dir_path, exist_ok=True)
             for staged_path, target in staged:
+                if any(_is_inside(target, blocked) for blocked in blocked_dirs):
+                    continue
+                if on_conflict == ZIP_CONFLICT_SKIP and os.path.lexists(target):
+                    continue  # 既存項目を残す (無確認上書きをしない)
                 parent_dir = os.path.dirname(target)
-                os.makedirs(parent_dir, exist_ok=True)
+                try:
+                    os.makedirs(parent_dir, exist_ok=True)
+                except OSError:
+                    if on_conflict == ZIP_CONFLICT_SKIP:
+                        continue  # 途中に同名ファイルがある等。既存を壊さず飛ばす
+                    raise
                 # 移し替え直前に親フォルダの実パスを再確認する (リンク対策)
                 if not _realpath_inside(parent_dir, dest_real):
                     continue
-                os.replace(staged_path, target)
+                # 退避→差し替え方式なので、種類が違う既存項目 (フォルダ等) も
+                # 失敗時に元へ戻せる
+                _swap_into_place(staged_path, target)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     if progress is not None and total == 0:

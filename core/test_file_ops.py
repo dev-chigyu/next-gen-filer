@@ -594,11 +594,21 @@ class ZipTests(FileOpsTestCase):
         self.assertFalse(os.path.exists(os.path.join(self.root, "escape.txt")))
         self.assertEqual(read(os.path.join(out, "ok.txt")), "good")
 
-    def test_extract_overwrites_existing_file(self):
+    def test_extract_skips_existing_file_by_default(self):
+        # v1.9.1: 無確認上書きをやめ、既定は既存ファイルを残す (安全側)
         write(os.path.join(self.src, "a.txt"), "new")
         archive = file_ops.create_zip([os.path.join(self.src, "a.txt")], self.dst)
         write(os.path.join(self.dst, "a.txt"), "old")
         file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+
+    def test_extract_overwrites_existing_file_when_confirmed(self):
+        write(os.path.join(self.src, "a.txt"), "new")
+        archive = file_ops.create_zip([os.path.join(self.src, "a.txt")], self.dst)
+        write(os.path.join(self.dst, "a.txt"), "old")
+        file_ops.extract_zip(
+            archive, self.dst, on_conflict=file_ops.ZIP_CONFLICT_OVERWRITE
+        )
         self.assertEqual(read(os.path.join(self.dst, "a.txt")), "new")
     def test_extract_bad_crc_keeps_existing_file(self):
         import zipfile
@@ -815,6 +825,202 @@ class HashTests(FileOpsTestCase):
         self.assertFalse(file_ops.hash_matches(digest, "0" * 64))
         self.assertFalse(file_ops.hash_matches(digest, ""))
         self.assertFalse(file_ops.hash_matches(digest, "   \n"))
+
+
+
+class SafetyFixTests(FileOpsTestCase):
+    """v1.9.1: 外部レビュー指摘の安全性修正の回帰テスト。"""
+
+    # --- 修正1: 置換コピー / 移動の中断で既存の宛先が消えない ---
+    def test_overwrite_copy_cancel_keeps_existing_dest(self):
+        write(os.path.join(self.src, "a.txt"), "new-content")
+        write(os.path.join(self.dst, "a.txt"), "old-content")
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.copy_item(
+                os.path.join(self.src, "a.txt"),
+                self.dst,
+                is_cancelled=lambda: True,
+                on_conflict=file_ops.CONFLICT_OVERWRITE,
+            )
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old-content")
+        self.assertEqual(sorted(os.listdir(self.dst)), ["a.txt"])  # 一時物も残らない
+
+    def test_overwrite_folder_copy_cancel_keeps_existing_dest(self):
+        write(os.path.join(self.src, "d", "new.txt"), "new")
+        write(os.path.join(self.dst, "d", "old.txt"), "old")
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.copy_item(
+                os.path.join(self.src, "d"),
+                self.dst,
+                is_cancelled=lambda: True,
+                on_conflict=file_ops.CONFLICT_OVERWRITE,
+            )
+        self.assertEqual(read(os.path.join(self.dst, "d", "old.txt")), "old")
+        self.assertEqual(sorted(os.listdir(self.dst)), ["d"])
+
+    def test_overwrite_copy_type_change_file_over_folder(self):
+        write(os.path.join(self.src, "a"), "file-content")
+        write(os.path.join(self.dst, "a", "inner.txt"), "old")
+        dest = file_ops.copy_item(
+            os.path.join(self.src, "a"),
+            self.dst,
+            on_conflict=file_ops.CONFLICT_OVERWRITE,
+        )
+        self.assertTrue(os.path.isfile(dest))
+        self.assertEqual(read(dest), "file-content")
+        self.assertEqual(sorted(os.listdir(self.dst)), ["a"])
+
+    def test_overwrite_copy_type_change_folder_over_file(self):
+        write(os.path.join(self.src, "d", "new.txt"), "new")
+        write(os.path.join(self.dst, "d"), "old-file")
+        dest = file_ops.copy_item(
+            os.path.join(self.src, "d"),
+            self.dst,
+            on_conflict=file_ops.CONFLICT_OVERWRITE,
+        )
+        self.assertTrue(os.path.isdir(dest))
+        self.assertEqual(read(os.path.join(dest, "new.txt")), "new")
+        self.assertEqual(sorted(os.listdir(self.dst)), ["d"])
+
+    def test_overwrite_move_cancel_keeps_dest_and_source(self):
+        write(os.path.join(self.src, "a.txt"), "new")
+        write(os.path.join(self.dst, "a.txt"), "old")
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.move_item(
+                os.path.join(self.src, "a.txt"),
+                self.dst,
+                is_cancelled=lambda: True,
+                on_conflict=file_ops.CONFLICT_OVERWRITE,
+            )
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+        self.assertEqual(read(os.path.join(self.src, "a.txt")), "new")
+
+    def test_overwrite_move_folder_replaces_and_removes_source(self):
+        write(os.path.join(self.src, "d", "new.txt"), "new")
+        write(os.path.join(self.dst, "d", "old.txt"), "old")
+        dest = file_ops.move_item(
+            os.path.join(self.src, "d"),
+            self.dst,
+            on_conflict=file_ops.CONFLICT_OVERWRITE,
+        )
+        self.assertEqual(read(os.path.join(dest, "new.txt")), "new")
+        self.assertFalse(os.path.exists(os.path.join(dest, "old.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.src, "d")))
+        self.assertEqual(sorted(os.listdir(self.dst)), ["d"])
+
+    def test_swap_failure_restores_existing_dest(self):
+        # 差し替え自体が失敗したら退避した既存項目が戻る
+        write(os.path.join(self.dst, "a.txt"), "old")
+        staged = os.path.join(self.dst, "staged.txt")
+        write(staged, "new")
+        real_rename = os.rename
+        calls = {"n": 0}
+
+        def flaky_rename(src_path, dst_path):
+            calls["n"] += 1
+            if calls["n"] == 2:  # 退避の次 (本体の差し替え) で失敗させる
+                raise OSError("simulated failure")
+            return real_rename(src_path, dst_path)
+
+        with mock.patch.object(file_ops.os, "rename", side_effect=flaky_rename):
+            with self.assertRaises(OSError):
+                file_ops._swap_into_place(staged, os.path.join(self.dst, "a.txt"))
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+
+    # --- 修正2: ZIP 展開の衝突検出とスキップ ---
+    def _make_zip(self, entries):
+        import zipfile
+
+        archive = os.path.join(self.root, "sample.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name, content in entries:
+                zf.writestr(name, content)
+        return archive
+
+    def test_find_zip_extract_conflicts(self):
+        archive = self._make_zip(
+            [("a.txt", "new"), ("d/b.txt", "new"), ("c.txt", "new")]
+        )
+        write(os.path.join(self.dst, "a.txt"), "old")
+        os.makedirs(os.path.join(self.dst, "d"))
+        self.assertEqual(
+            file_ops.find_zip_extract_conflicts(archive, self.dst), ["a.txt"]
+        )
+
+    def test_find_zip_extract_conflicts_type_mismatch(self):
+        archive = self._make_zip([("d/b.txt", "new")])
+        write(os.path.join(self.dst, "d"), "file-not-folder")
+        self.assertEqual(
+            file_ops.find_zip_extract_conflicts(archive, self.dst), ["d/b.txt"]
+        )
+
+    def test_extract_skip_keeps_existing_and_extracts_rest(self):
+        archive = self._make_zip([("a.txt", "new-a"), ("b.txt", "new-b")])
+        write(os.path.join(self.dst, "a.txt"), "old-a")
+        file_ops.extract_zip(archive, self.dst)  # 既定はスキップ
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old-a")
+        self.assertEqual(read(os.path.join(self.dst, "b.txt")), "new-b")
+
+    def test_extract_overwrite_type_mismatch(self):
+        archive = self._make_zip([("a.txt", "new")])
+        write(os.path.join(self.dst, "a.txt", "inner.txt"), "old")
+        file_ops.extract_zip(
+            archive, self.dst, on_conflict=file_ops.ZIP_CONFLICT_OVERWRITE
+        )
+        self.assertTrue(os.path.isfile(os.path.join(self.dst, "a.txt")))
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "new")
+
+    def test_extract_invalid_on_conflict_raises(self):
+        archive = self._make_zip([("a.txt", "new")])
+        with self.assertRaises(ValueError):
+            file_ops.extract_zip(archive, self.dst, on_conflict="bogus")
+
+    # --- 修正3: NTFS 付随データ (ADS) ---
+    def test_list_named_streams_empty_off_windows(self):
+        if os.name == "nt":
+            self.skipTest("Windows では実ストリームを見るため対象外")
+        write(os.path.join(self.src, "a.txt"), "x")
+        self.assertEqual(
+            file_ops.list_named_streams(os.path.join(self.src, "a.txt")), []
+        )
+        self.assertEqual(
+            file_ops.find_items_with_named_streams([self.src]), []
+        )
+
+    def test_copy_named_streams_copies_stream_content(self):
+        # Linux では "file:meta:$DATA" がそのまま別ファイルになることを利用し、
+        # ストリーム一覧をモックしてコピー処理自体を検証する
+        src = os.path.join(self.src, "a.txt")
+        write(src, "body")
+        write(src + ":meta:$DATA", "stream-data")
+        dest = os.path.join(self.dst, "a.txt")
+        write(dest, "body")
+        with mock.patch.object(
+            file_ops, "list_named_streams", return_value=[":meta:$DATA"]
+        ):
+            file_ops._copy_named_streams(src, dest)
+        self.assertEqual(read(dest + ":meta:$DATA"), "stream-data")
+        # コピー経路 (_copy_file_chunked) からも呼ばれることを確認する
+        # (Linux ではストリームが別ファイルになり rename で付いてこないため、
+        #  呼び出し自体をモックで見る。実機 Windows では付随して移動する)
+        with mock.patch.object(file_ops, "_copy_named_streams") as mocked:
+            file_ops.copy_item(src, self.dst, on_conflict=file_ops.CONFLICT_OVERWRITE)
+        mocked.assert_called_once()
+
+    def test_copy_named_streams_failure_keeps_existing_dest(self):
+        src = os.path.join(self.src, "a.txt")
+        write(src, "new-body")
+        write(os.path.join(self.dst, "a.txt"), "old-body")
+        # ストリームが読めない状況 (存在しないストリーム名) を作る
+        with mock.patch.object(
+            file_ops, "list_named_streams", return_value=[":missing:$DATA"]
+        ):
+            with self.assertRaises(OSError):
+                file_ops.copy_item(
+                    src, self.dst, on_conflict=file_ops.CONFLICT_OVERWRITE
+                )
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old-body")
+        self.assertEqual(sorted(os.listdir(self.dst)), ["a.txt"])
 
 
 if __name__ == "__main__":
