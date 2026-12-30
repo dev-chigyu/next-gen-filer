@@ -107,6 +107,11 @@ class MainWindow(QMainWindow):
 
         self.analyzer_btn = self._create_button("💾 空き容量", self.show_disk_space_info)
         self.file_tools_btn = self._create_button("🔒 ファイル暗号化/完全削除", self.open_file_tools)
+        self.hash_btn = self._create_button(
+            "🔑 ハッシュを計算",
+            self.open_hash_dialog,
+            tooltip="選択中のファイル1つのハッシュ値を計算して照合します",
+        )
         self.sftp_btn = self._create_button(
             "🌐 SFTP接続",
             self.open_sftp_dialog,
@@ -120,7 +125,7 @@ class MainWindow(QMainWindow):
         )
         self.pane_toggle_btn.setCheckable(True)
 
-        for button in (self.analyzer_btn, self.file_tools_btn, self.sftp_btn, self.pane_toggle_btn):
+        for button in (self.analyzer_btn, self.file_tools_btn, self.hash_btn, self.sftp_btn, self.pane_toggle_btn):
             layout.addWidget(button)
 
         layout.addStretch()  # ボタンを左側に寄せる
@@ -380,6 +385,10 @@ class MainWindow(QMainWindow):
     def open_file_tools(self):
         """ファイル暗号化/完全削除ダイアログを開く"""
         FileToolsDialog(self).exec()
+
+    def open_hash_dialog(self):
+        """アクティブペインで選択中のファイルのハッシュ計算ダイアログを開く"""
+        self.get_active_pane().open_hash_dialog()
 
     def open_sftp_dialog(self):
         """SFTP接続ダイアログを開く"""
