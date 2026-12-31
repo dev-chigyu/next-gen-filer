@@ -53,6 +53,42 @@ def _setup_logging():
     return logger
 
 
+def _show_native_error(message):
+    """Qt が使えない初期化失敗でも見えるよう、OS の通知で知らせる。
+
+    pythonw 起動では標準エラー出力が見えず、QApplication が無いと
+    QMessageBox も出せないため、Windows では Win32 MessageBoxW を
+    直接使う。Windows 以外では標準エラー出力に書く。
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            # MB_ICONERROR = 0x10。ctypes の str はワイド文字列として渡る
+            ctypes.windll.user32.MessageBoxW(
+                None, message, "NextGenFiler エラー", 0x00000010
+            )
+            return
+        except Exception:  # noqa: BLE001 - 通知に失敗してもログは残っている
+            pass
+    try:
+        print(message, file=sys.stderr)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _fatal_startup_error(logger, reason):
+    """初期化失敗をログに残し、利用者に通知して終了する (無言終了防止)。"""
+    logger.exception(reason)
+    message = f"NextGenFiler を起動できませんでした。\n{reason}"
+    if _log_path:
+        message += f"\n\n詳細はログファイルに記録されています:\n{_log_path}"
+    else:
+        message += "\n\nログファイルも作成できませんでした。"
+    _show_native_error(message)
+    sys.exit(1)
+
+
 def _show_error_dialog():
     """エラー発生とログの場所を知らせる (メインスレッドから呼ぶこと)。
 
@@ -68,14 +104,24 @@ def _show_error_dialog():
         from PySide6.QtWidgets import QApplication, QMessageBox
 
         if QApplication.instance() is None:
+            # Qt 初期化前の例外でも無言にしない
+            _error_dialog_shown_at = now
+            message = "予期しないエラーが発生しました。"
+            if _log_path:
+                message += f"\n詳細はログファイルに記録されています:\n{_log_path}"
+            _show_native_error(message)
             return
         _error_dialog_shown_at = now
         message = "予期しないエラーが発生しました。"
         if _log_path:
             message += f"\n詳細はログファイルに記録されています:\n{_log_path}"
         QMessageBox.critical(None, "NextGenFiler エラー", message)
-    except Exception:  # noqa: BLE001 - 通知に失敗してもアプリは続ける
-        pass
+    except Exception:  # noqa: BLE001 - Qt 通知に失敗したら OS 通知へ落とす
+        _error_dialog_shown_at = now
+        message = "予期しないエラーが発生しました。"
+        if _log_path:
+            message += f"\n詳細はログファイルに記録されています:\n{_log_path}"
+        _show_native_error(message)
 
 
 def _log_exception(exc_type, exc_value, exc_tb):
@@ -154,25 +200,30 @@ def main():
     try:
         from PySide6.QtWidgets import QApplication
 
+        from ui.app_icon import create_app_icon
         from ui.main_window import MainWindow
         from version import __version__
     except Exception:
-        # import 失敗もログに残してから終了する (無言終了にしない)。
-        # 再送出すると sys.excepthook でも同じトレースが記録されて
-        # 二重ログになるため、ここで記録して終了コードで終わる
-        logger.exception("起動に必要なモジュールの読み込みに失敗しました")
-        sys.exit(1)
+        # import 失敗もログに残し、Win32 ダイアログ等で知らせてから
+        # 終了する (pythonw 起動で無言終了にしない)。再送出すると
+        # sys.excepthook でも同じトレースが記録されて二重ログになるため、
+        # ここで記録して終了コードで終わる
+        _fatal_startup_error(
+            logger, "起動に必要なモジュールの読み込みに失敗しました"
+        )
     logger.info("NextGenFiler v%s starting", __version__)
     _set_app_user_model_id()
     try:
         app = QApplication(sys.argv)
     except Exception:
-        logger.exception("アプリケーションの初期化に失敗しました")
-        sys.exit(1)
+        _fatal_startup_error(logger, "アプリケーションの初期化に失敗しました")
     app.setOrganizationName("KotaOkano")
     app.setApplicationName("NextGenFiler")
     app.setApplicationVersion(__version__)
-    _install_error_bridge()
+    try:
+        _install_error_bridge()
+    except Exception:  # noqa: BLE001 - 通知の橋が無くても起動は続ける
+        logger.exception("エラー通知の初期化に失敗しました")
     # 終了経路 (ウィンドウを閉じる以外も含む) で後片付けが走るようにする。
     # 保持中ワーカーの待機はタイムアウト付きなので終了を妨げない
     try:
@@ -184,17 +235,31 @@ def main():
     except Exception:  # noqa: BLE001 - 登録に失敗しても起動は続ける
         logger.exception("終了時の後片付けの登録に失敗しました")
 
-    from ui.app_icon import create_app_icon
-
-    app.setWindowIcon(create_app_icon())
+    try:
+        app.setWindowIcon(create_app_icon())
+    except Exception:  # noqa: BLE001 - アイコンが無くても起動は続ける
+        logger.exception("アプリアイコンの作成に失敗しました")
+        _show_error_dialog()
     try:
         window = MainWindow()
     except Exception:
-        logger.exception("メインウィンドウの作成に失敗しました")
-        sys.exit(1)
+        _fatal_startup_error(logger, "メインウィンドウの作成に失敗しました")
     window.show()
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        # _setup_logging 自体の失敗など、main() 内で捕捉し切れなかった
+        # 初期化失敗も無言終了にしない
+        if _logger is not None:
+            _logger.exception("起動処理で予期しないエラーが発生しました")
+        message = "NextGenFiler を起動できませんでした。"
+        if _log_path:
+            message += f"\n\n詳細はログファイルに記録されています:\n{_log_path}"
+        _show_native_error(message)
+        sys.exit(1)

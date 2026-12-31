@@ -32,17 +32,35 @@ class KnownHosts:
     # 同じプロセス内での同時更新 (読み込み→保存の競合) で記録が
     # 消えないよう、更新はロックで直列化する。保存自体は一時ファイル
     # 経由のアトミック置換なので、途中終了でもファイルは壊れない
-    _lock = threading.Lock()
+    _lock = threading.RLock()
 
     def __init__(self, path: str):
         self.path = path
 
     def _load(self) -> list:
-        """[(ホスト表記, 鍵の種類, 鍵のバイト列), ...]。壊れた行はログに残して無視する。"""
+        """[(ホスト表記, 鍵の種類, 鍵のバイト列), ...]。壊れた行はログに残して無視する。
+
+        ファイル自体が UTF-8 として読めないほど破損している場合は、
+        例外で接続処理を落とさず、ログに残して破損ファイルを退避した
+        うえで空扱いにする (退避先に元の内容が残るので復旧できる)。
+        """
+        # 退避と保存が競合しないようロックで直列化する (更新系は既に
+        # ロック保持中に呼ぶため RLock にしている)
+        with self._lock:
+            return self._load_locked()
+
+    def _load_locked(self) -> list:
         try:
             with open(self.path, encoding="utf-8") as f:
                 lines = f.read().splitlines()
         except FileNotFoundError:
+            return []
+        except UnicodeDecodeError as exc:
+            logger.warning(
+                "known_hosts が破損しているため退避して空扱いにします: %s (%s)",
+                self.path, exc,
+            )
+            self._backup_corrupt_file()
             return []
 
         entries = []
@@ -61,6 +79,22 @@ class KnownHosts:
                 continue
             entries.append((parts[0], parts[1], blob))
         return entries
+
+    def _backup_corrupt_file(self) -> None:
+        """破損した known_hosts を上書きせず退避する。失敗しても例外にしない。"""
+        backup = self.path + ".corrupt"
+        n = 2
+        while os.path.lexists(backup):
+            backup = f"{self.path}.corrupt-{n}"
+            n += 1
+        try:
+            os.replace(self.path, backup)
+            logger.warning("破損した known_hosts を退避しました: %s", backup)
+        except OSError as exc:
+            logger.warning(
+                "破損した known_hosts を退避できませんでした: %s (%s)",
+                self.path, exc,
+            )
 
     def _save(self, entries: list) -> None:
         directory = os.path.dirname(os.path.abspath(self.path))

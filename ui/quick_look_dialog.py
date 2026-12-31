@@ -1,6 +1,6 @@
 import os
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QLabel, QTextEdit
-from PySide6.QtGui import QPixmap, QKeyEvent
+from PySide6.QtGui import QImageReader, QKeyEvent, QPixmap
 from PySide6.QtCore import Qt, QUrl
 
 from core.file_utils import decode_text_bytes
@@ -8,6 +8,16 @@ from core.file_utils import decode_text_bytes
 IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp']
 TEXT_EXTS = ['.txt', '.py', '.md', '.json', '.css', '.js', '.csv', '.log']
 HTML_EXTS = ['.html', '.htm']
+
+# プレビュー表示サイズと、読み込み時に確保してよいメモリの上限。
+# 巨大画像をそのまま QPixmap に読むと、展開後のピクセル分だけ
+# メモリを確保して固まる・落ちることがあるため、縮小して読む。
+_PREVIEW_WIDTH = 780
+_PREVIEW_HEIGHT = 580
+# HiDPI でもぼやけないよう表示サイズの2倍までは読み込む
+_MAX_DECODE_WIDTH = _PREVIEW_WIDTH * 2
+_MAX_DECODE_HEIGHT = _PREVIEW_HEIGHT * 2
+_MAX_IMAGE_ALLOCATION_MB = 256
 
 
 class QuickLookDialog(QDialog):
@@ -34,11 +44,7 @@ class QuickLookDialog(QDialog):
 
         # 画像ファイルの場合
         if ext in IMAGE_EXTS:
-            label = QLabel()
-            pixmap = QPixmap(self.file_path)
-            label.setPixmap(pixmap.scaled(780, 580, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            label.setAlignment(Qt.AlignCenter)
-            layout.addWidget(label)
+            layout.addWidget(self._image_view())
 
         # PDF の場合
         elif ext == '.pdf':
@@ -60,6 +66,46 @@ class QuickLookDialog(QDialog):
                 f"プレビュー未対応の形式です\nファイル名: {os.path.basename(self.file_path)}\nパス: {self.file_path}"
             ))
 
+    def _image_view(self) -> QLabel:
+        """画像を縮小して読み込む (巨大画像でメモリを圧迫しないため)。"""
+        # 上限が無効 (0) な環境では、巨大画像の展開で落ちないよう
+        # Qt 既定相当の上限を入れる。既に設定済みなら触らない
+        if QImageReader.allocationLimit() == 0:
+            QImageReader.setAllocationLimit(_MAX_IMAGE_ALLOCATION_MB)
+
+        reader = QImageReader(self.file_path)
+        reader.setAutoTransform(True)  # EXIF の向きを反映する
+        size = reader.size()
+        if size.isValid() and (
+            size.width() > _MAX_DECODE_WIDTH or size.height() > _MAX_DECODE_HEIGHT
+        ):
+            # 対応形式ではデコーダ側で縮小され、巨大画像でも
+            # 全ピクセル分を確保せずに済むことが多い
+            reader.setScaledSize(
+                size.scaled(
+                    _MAX_DECODE_WIDTH, _MAX_DECODE_HEIGHT, Qt.KeepAspectRatio
+                )
+            )
+        image = reader.read()
+        if image.isNull():
+            return self._fallback_label(
+                "画像を読み込めませんでした\n"
+                "（大きすぎるか、対応していない形式の可能性があります）\n"
+                f"ファイル名: {os.path.basename(self.file_path)}"
+            )
+        label = QLabel()
+        pixmap = QPixmap.fromImage(image)
+        label.setPixmap(
+            pixmap.scaled(
+                _PREVIEW_WIDTH,
+                _PREVIEW_HEIGHT,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
+        )
+        label.setAlignment(Qt.AlignCenter)
+        return label
+
     def _text_view(self) -> QTextEdit:
         text_edit = QTextEdit()
         text_edit.setReadOnly(True)
@@ -79,6 +125,9 @@ class QuickLookDialog(QDialog):
 
     def _fallback_label(self, text: str) -> QLabel:
         label = QLabel(text)
+        # ファイル名・パスに <b> 等が含まれても HTML として解釈しない
+        label.setTextFormat(Qt.PlainText)
+        label.setWordWrap(True)
         label.setAlignment(Qt.AlignCenter)
         return label
 

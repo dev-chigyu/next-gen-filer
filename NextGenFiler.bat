@@ -34,10 +34,8 @@ set "REQFILE=requirements-locked.txt"
 set "REQARGS=--require-hashes -r requirements-locked.txt"
 
 call :compute_reqhash
-set "SAVEDHASH="
-if exist "python\.setup_done" set /p SAVEDHASH=<"python\.setup_done"
-call :sanitize_savedhash
-if not defined REQHASH goto :dist_setup
+if not defined REQHASH goto :hash_error
+call :sanitize_savedhash "python\.setup_done"
 if "%SAVEDHASH%"=="%REQHASH%" goto :dist_run
 
 :dist_setup
@@ -51,6 +49,13 @@ echo.
 "python\python.exe" -m pip --version >nul 2>&1
 if not errorlevel 1 goto :dist_install
 echo [1/2] Installing pip...
+if exist "python\get-pip.py" goto :dist_run_getpip
+echo.
+echo [ERROR] python\get-pip.py was not found.
+echo Please extract the whole ZIP again. Setup was aborted.
+pause
+exit /b 1
+:dist_run_getpip
 "python\python.exe" "python\get-pip.py" --no-warn-script-location
 if not errorlevel 1 goto :dist_install
 echo.
@@ -69,9 +74,11 @@ pause
 exit /b 1
 
 :dist_done
-rem Record the requirements hash (no trailing newline, so set /p reads it cleanly)
-if defined REQHASH <nul set /p "=%REQHASH%">"python\.setup_done"
-if not defined REQHASH <nul set /p "=done">"python\.setup_done"
+rem Record the requirements hash (no trailing newline, so set /p reads it cleanly).
+rem Never write a placeholder such as "done": without a real hash the next
+rem launch cannot tell setup is complete and would reinstall every time.
+if not defined REQHASH goto :hash_error
+<nul set /p "=%REQHASH%">"python\.setup_done"
 echo.
 echo Setup completed! Starting NextGenFiler...
 
@@ -146,6 +153,8 @@ exit /b 1
 :dev_locked_ok
 set "REQFILE=requirements-locked.txt"
 set "REQARGS=--require-hashes -r requirements-locked.txt"
+call :compute_reqhash
+if not defined REQHASH goto :hash_error
 
 :dev_venv
 if exist ".venv\Scripts\python.exe" goto :dev_check
@@ -160,10 +169,8 @@ exit /b 1
 
 :dev_check
 call :compute_reqhash
-set "SAVEDHASH="
-if exist ".venv\.setup_done" set /p SAVEDHASH=<".venv\.setup_done"
-call :sanitize_savedhash
-if not defined REQHASH goto :dev_install
+if not defined REQHASH goto :hash_error
+call :sanitize_savedhash ".venv\.setup_done"
 if "%SAVEDHASH%"=="%REQHASH%" goto :dev_run
 echo Libraries need to be installed or updated. Setting up...
 
@@ -197,10 +204,11 @@ pause
 exit /b 1
 
 :dev_done
-rem Record the requirements hash only after a successful install
+rem Record the requirements hash only after a successful install.
+rem Never write a placeholder such as "done" (see :dist_done).
 call :compute_reqhash
-if defined REQHASH <nul set /p "=%REQHASH%">".venv\.setup_done"
-if not defined REQHASH <nul set /p "=done">".venv\.setup_done"
+if not defined REQHASH goto :hash_error
+<nul set /p "=%REQHASH%">".venv\.setup_done"
 echo Setup completed! Starting NextGenFiler...
 
 :dev_run
@@ -233,15 +241,43 @@ for /f "skip=1 delims=" %%H in ('certutil -hashfile "%REQFILE%" SHA256 2^>nul') 
 if defined REQHASH set "REQHASH=%REQHASH: =%"
 if defined REQHASH if "%REQHASH:~63,1%"=="" set "REQHASH="
 if defined REQHASH if not "%REQHASH:~64,1%"=="" set "REQHASH="
+rem Reject non-hex output (e.g. a certutil error line) as well: saving it
+rem would fail validation on the next launch and reinstall every time.
+rem FOR /F with hex delimiters yields a token only if a non-hex
+rem character is present.
+if defined REQHASH for /f "delims=0123456789abcdefABCDEF" %%C in ("%REQHASH%") do set "REQHASH="
 goto :eof
 
 :sanitize_savedhash
+rem Usage: call :sanitize_savedhash "path\to\.setup_done"
 rem A corrupted .setup_done must not break the comparison syntax or
-rem inject batch commands. Keep only a 64-character hash; anything
-rem else is treated as "setup needed".
+rem inject batch commands. The file content is validated with FINDSTR
+rem BEFORE it is read into a variable, so untrusted text is never
+rem expanded by the batch parser. Only an exact 64-digit hex hash is
+rem kept; anything else is treated as "setup needed".
+set "SAVEDHASH="
+if "%~1"=="" goto :eof
+if not exist "%~1" goto :eof
+rem Reject the file if ANY line contains a non-hex character
+rem (FINDSTR /V finds such a line). Only then is it safe to read the
+rem first line into a variable and check its length.
+findstr /v /r /x /c:"[0-9a-fA-F]*" "%~1" >nul 2>&1
+if errorlevel 2 goto :eof
+if not errorlevel 1 goto :eof
+set /p SAVEDHASH=<"%~1"
 if not defined SAVEDHASH goto :eof
-set "SAVEDHASH=%SAVEDHASH: =%"
-set "SAVEDHASH=%SAVEDHASH:"=%"
 if "%SAVEDHASH:~63,1%"=="" set "SAVEDHASH="
 if defined SAVEDHASH if not "%SAVEDHASH:~64,1%"=="" set "SAVEDHASH="
 goto :eof
+
+:hash_error
+rem certutil could not produce the requirements hash. Do not install
+rem anything and do not write a placeholder marker: that would either
+rem hide the failure or reinstall the libraries on every launch.
+echo.
+echo [ERROR] Could not compute the SHA-256 hash of requirements-locked.txt
+echo ^(certutil failed^). Setup was aborted and NextGenFiler was not started.
+echo Please extract the whole ZIP again, check that certutil.exe is
+echo available, and try again.
+pause
+exit /b 1

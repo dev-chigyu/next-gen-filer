@@ -47,7 +47,10 @@ def _remembered() -> list:
     value = _settings().value(_SETTINGS_KEY, [])
     if isinstance(value, str):
         return [value] if value else []
-    return list(value or [])
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if isinstance(item, str)]
+    # 設定が壊れている (数値など) ときは記憶なしとして扱う
+    return []
 
 
 def is_zip_warning_suppressed(archive: str, suffix: str = "") -> bool:
@@ -66,6 +69,19 @@ def remember_zip_warning(archive: str, suffix: str = ""):
     settings = _settings()
     settings.setValue(_SETTINGS_KEY, remembered[-_MAX_REMEMBERED:])
     settings.sync()
+
+
+def _plain_label(text: str, word_wrap: bool = False) -> QLabel:
+    """外部由来の文字列 (ファイル名など) を表示するラベル。
+
+    QLabel の既定 (AutoText) では <b> のようなファイル名が HTML と
+    して解釈され、表示が崩れたりリンク化したりするため、
+    プレーンテキストとして固定する。
+    """
+    label = QLabel(text)
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(word_wrap)
+    return label
 
 
 class ZipWarningDialog(QDialog):
@@ -103,8 +119,9 @@ class ZipWarningDialog(QDialog):
         icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
         icon_label.setPixmap(icon.pixmap(40, 40))
         heading.addWidget(icon_label)
-        title = QLabel("非常に大きなファイルが展開されようとしています")
-        title.setWordWrap(True)
+        title = _plain_label(
+            "非常に大きなファイルが展開されようとしています", word_wrap=True
+        )
         title_font = title.font()
         title_font.setBold(True)
         title_font.setPointSize(title_font.pointSize() + 2)
@@ -112,8 +129,7 @@ class ZipWarningDialog(QDialog):
         heading.addWidget(title, 1)
         layout.addLayout(heading)
 
-        description = QLabel(self._description_text())
-        description.setWordWrap(True)
+        description = _plain_label(self._description_text(), word_wrap=True)
         layout.addWidget(description)
 
         layout.addWidget(self._info_card())
@@ -191,22 +207,22 @@ class ZipWarningDialog(QDialog):
             "QFrame#zipWarningCard QLabel { background: transparent; }"
         )
         form = QFormLayout(card)
-        form.addRow("ファイル名", QLabel(assessment.display_name))
+        form.addRow("ファイル名", _plain_label(assessment.display_name, word_wrap=True))
         form.addRow(
             "サイズ変化",
-            QLabel(
+            _plain_label(
                 f"{file_ops.format_size(assessment.archive_size)} → "
                 f"{file_ops.format_size(assessment.total_size)}"
                 f"（約 {assessment.ratio:,.0f} 倍）"
             ),
         )
-        form.addRow("項目数", QLabel(f"{assessment.entry_count:,} 件"))
+        form.addRow("項目数", _plain_label(f"{assessment.entry_count:,} 件"))
         if assessment.largest_name:
-            largest = QLabel(
+            largest = _plain_label(
                 f"{assessment.largest_name}"
-                f"（{file_ops.format_size(assessment.largest_size)}）"
+                f"（{file_ops.format_size(assessment.largest_size)}）",
+                word_wrap=True,
             )
-            largest.setWordWrap(True)
             form.addRow("一番大きいファイル", largest)
         return card
 
@@ -215,7 +231,7 @@ class ZipWarningDialog(QDialog):
         drive = os.path.splitdrive(os.path.abspath(dest_dir))[0]
         drive_label = f"{drive} ドライブ" if drive else "展開先"
         if usage is None or usage.total <= 0:
-            layout.addWidget(QLabel(f"{drive_label}の空き容量を確認できませんでした"))
+            layout.addWidget(_plain_label(f"{drive_label}の空き容量を確認できませんでした"))
             return layout
 
         total_size = self.assessment.total_size
@@ -230,7 +246,7 @@ class ZipWarningDialog(QDialog):
                 f"{drive_label}の空き容量: {file_ops.format_size(usage.free)}"
                 f"（{file_ops.format_size(-free_after)} 不足しています）"
             )
-        layout.addWidget(QLabel(summary))
+        layout.addWidget(_plain_label(summary))
 
         # 展開前後の使用量を2段のバーで見せる
         for caption, used in (
@@ -238,7 +254,7 @@ class ZipWarningDialog(QDialog):
             ("展開後", min(usage.used + total_size, usage.total)),
         ):
             row = QHBoxLayout()
-            row.addWidget(QLabel(caption))
+            row.addWidget(_plain_label(caption))
             bar = QProgressBar()
             bar.setRange(0, 1000)
             bar.setValue(round(used / usage.total * 1000))

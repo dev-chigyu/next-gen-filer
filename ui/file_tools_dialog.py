@@ -133,6 +133,7 @@ class FileToolsDialog(QDialog):
             "⚠️ パスワードを忘れると、ファイルは二度と開けません。"
         )
         description.setWordWrap(True)
+        description.setTextFormat(Qt.PlainText)
         layout.addWidget(description)
 
         self.crypto_path_input = QLineEdit()
@@ -194,10 +195,14 @@ class FileToolsDialog(QDialog):
             "削除され、元に戻せません。通常のデータ復元ソフトでの復元は非常に困難になります。\n\n"
             "ただし、SSD ではウェアレベリングのため、上書きしたはずの領域に古いデータが残ることが"
             "あります。また、クラウド同期（OneDrive など）・シャドウコピーでは、古いデータが別の場所に"
-            "残ることがあり、完全な消去は保証できません。特に重要なデータは、ドライブ全体の暗号化"
-            "（BitLocker など）と併用してください。"
+            "残ることがあり、完全な消去は保証できません。\n"
+            "ハードリンク（同じ実体を指す別のファイル名）がある場合、その別名のファイル自体は"
+            "残ります（中身は上書きされます）。NTFS の代替データストリーム（ADS）は上書きの"
+            "対象外のため、削除後もデータの痕跡が残る可能性があります。\n"
+            "特に重要なデータは、ドライブ全体の暗号化（BitLocker など）と併用してください。"
         )
         warning.setWordWrap(True)
+        warning.setTextFormat(Qt.PlainText)
         warning.setStyleSheet("color: #f85149; font-weight: bold; padding: 4px;")
         layout.addWidget(warning)
 
@@ -396,6 +401,8 @@ class FileToolsDialog(QDialog):
             "最終確認 - シュレッダー",
             f"本当に以下のファイルを上書き削除しますか？\n\n{os.path.normpath(path)}\nサイズ: {size}\n\n"
             "※ 上書き削除のため、SSDでは消去を保証できません。\n"
+            "※ ハードリンクの別名のファイル自体は残り、"
+            "代替データストリーム（ADS）は上書き対象外です。\n"
             "（元に戻すことはできません）",
         ):
             return

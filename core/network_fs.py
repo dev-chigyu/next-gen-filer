@@ -1,10 +1,12 @@
 from __future__ import annotations
+import logging
 import os
 import posixpath
 import re
 import socket
 import stat
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -12,6 +14,8 @@ import paramiko
 
 from core import file_ops
 from core.known_hosts import STATUS_CHANGED, STATUS_KNOWN, STATUS_UNKNOWN, KnownHosts, fingerprint
+
+logger = logging.getLogger("NextGenFiler.network_fs")
 
 CONNECT_TIMEOUT = 10.0  # 接続・バナー・認証のタイムアウト（秒）
 OPERATION_TIMEOUT = 30.0  # 接続後の通信で、データが全く来ないと諦める時間（秒）
@@ -127,6 +131,17 @@ def _make_callback(progress: Optional[ProgressCallback], is_cancelled: Optional[
 
 # keyboard-interactive のプロンプト判定用
 _PASSWORD_PROMPT_WORDS = ("password", "パスワード", "passphrase", "パスフレーズ")
+# パスワード変更系のプロンプト。これらに現行パスワードを返すと、新しい
+# パスワードとして現行パスワードが設定されたり、変更手続きに現行
+# パスワードが流れたりするため、パスワードらしい文言でも応答しない
+_PASSWORD_CHANGE_WORDS = (
+    "new password", "old password", "current password",
+    "change password", "password change", "password expired",
+    "confirm password", "retype password", "password again",
+    "新しいパスワード", "新パスワード", "現在のパスワード",
+    "古いパスワード", "旧パスワード", "パスワードの変更",
+    "パスワードを変更", "パスワードの有効期限", "期限切れ",
+)
 _NON_PASSWORD_PROMPT_WORDS = (
     "verification", "one-time", "otp", "token", "code", "認証コード",
     "ワンタイム", "確認コード", "second factor", "2fa", "totp",
@@ -157,6 +172,9 @@ def keyboard_interactive_responses(prompts, password: Optional[str]) -> list:
             text = str(prompt).casefold()
             echo = False
         if echo:
+            responses.append("")
+        elif any(word in text for word in _PASSWORD_CHANGE_WORDS):
+            # パスワード変更系 ("new password" 等) には現行パスワードを返さない
             responses.append("")
         elif any(word in text for word in _NON_PASSWORD_PROMPT_WORDS):
             responses.append("")
@@ -192,6 +210,15 @@ class SFTPManager:
         self.current_port = 0
         self.home_path = "/"
         self.current_path = "/"
+        # disconnect (UI 終了時など別スレッドから) と connect / list_dir が
+        # 競合しても状態が壊れたり接続がリークしたりしないためのロックと
+        # キャンセル状態。_pending_transport は接続処理中の transport で、
+        # disconnect がこれを閉じることで接続処理を中断させる
+        self._lock = threading.RLock()
+        self._connecting = False
+        self._cancel_requested = False
+        self._pending_transport = None
+        self._generation = 0  # 接続試行の世代 (古い試行の結果を捨てるため)
 
     # ==================================================================
     # ホスト鍵の確認
@@ -241,14 +268,25 @@ class SFTPManager:
         ordered = [t for t in known if t in supported] + [t for t in supported if t not in known]
         options.key_types = tuple(ordered)
 
-    def _open_transport(self, hostname: str, port: int, timeout: float):
-        """TCP 接続して SSH のやり取り（鍵交換）まで進め、(transport, サーバーの鍵) を返す。認証はしない。"""
+    def _open_transport(self, hostname: str, port: int, timeout: float, on_transport=None):
+        """TCP 接続して SSH のやり取り（鍵交換）まで進め、(transport, サーバーの鍵) を返す。認証はしない。
+
+        on_transport を渡すと、transport を作った直後 (鍵交換の前) に
+        呼ばれる。disconnect が接続処理中の transport を閉じて中断
+        できるよう、呼び出し側がここで登録するために使う。
+        """
         sock = socket.create_connection((hostname, port), timeout=timeout)
         try:
             transport = paramiko.Transport(sock)
         except Exception:
             sock.close()
             raise
+        if on_transport is not None:
+            try:
+                on_transport(transport)
+            except BaseException:
+                self._close_quietly(transport)
+                raise
 
         try:
             transport.banner_timeout = timeout
@@ -279,16 +317,43 @@ class SFTPManager:
 
         サーバーの鍵が確認済み（known_hosts に保存済みで一致）でなければ、認証せずに中止する。
         key_filename を指定すると鍵認証、指定しなければパスワード認証。
+        接続処理中に別スレッドから disconnect() された場合は中断し、
+        接続が完了していても閉じてから TransferCancelled を送出する。
         """
-        self.disconnect()
+        with self._lock:
+            if self._connecting:
+                raise SFTPError("SFTP への接続処理中です。")
+            self._connecting = True
+            self._cancel_requested = False
+            self._generation += 1
+            generation = self._generation
+            old_sftp, old_transport = self._detach_connection_locked()
+        self._close_connection(old_sftp, old_transport)
 
-        pkey = self._load_private_key(key_filename, passphrase) if key_filename else None
-        if pkey is None and not password:
-            raise AuthenticationFailed("パスワードまたは秘密鍵ファイルを指定してください。")
+        def _is_cancelled() -> bool:
+            with self._lock:
+                return self._cancel_requested or generation != self._generation
+
+        def _register_transport(transport) -> None:
+            # disconnect が接続処理中の transport を閉じられるよう登録する。
+            # 既にキャンセル済みなら登録せず例外で中断する
+            with self._lock:
+                if self._cancel_requested or generation != self._generation:
+                    raise TransferCancelled("接続がキャンセルされました。")
+                self._pending_transport = transport
 
         transport = None
+        sftp = None
         try:
-            transport, key = self._open_transport(hostname, port, timeout)
+            pkey = self._load_private_key(key_filename, passphrase) if key_filename else None
+            if pkey is None and not password:
+                raise AuthenticationFailed("パスワードまたは秘密鍵ファイルを指定してください。")
+            if _is_cancelled():
+                raise TransferCancelled("接続がキャンセルされました。")
+
+            transport, key = self._open_transport(
+                hostname, port, timeout, on_transport=_register_transport
+            )
 
             info = HostKeyInfo(hostname, port, key.get_name(), key.asbytes())
             status = self.host_key_status(info)
@@ -296,8 +361,12 @@ class SFTPManager:
                 raise UnknownHostKeyError(info)
             if status == STATUS_CHANGED:
                 raise ChangedHostKeyError(info)
+            if _is_cancelled():
+                raise TransferCancelled("接続がキャンセルされました。")
 
             self._authenticate(transport, username, password, pkey)
+            if _is_cancelled():
+                raise TransferCancelled("接続がキャンセルされました。")
 
             sftp = paramiko.SFTPClient.from_transport(transport)
             if sftp is None:
@@ -307,18 +376,40 @@ class SFTPManager:
             sftp.get_channel().settimeout(OPERATION_TIMEOUT)
             transport.set_keepalive(KEEPALIVE_SECONDS)
             home = sftp.normalize(".")
+
+            with self._lock:
+                if self._cancel_requested or generation != self._generation:
+                    cancelled = True
+                else:
+                    cancelled = False
+                    self.transport, self.sftp = transport, sftp
+                    self.connected = True
+                    self.current_host, self.current_port = hostname, port
+                    self.home_path = self.current_path = home or "/"
+                    if self._pending_transport is transport:
+                        self._pending_transport = None
+                    # 公開済みの接続は finally の後始末で閉じない
+                    transport = None
+                    sftp = None
+            if cancelled:
+                raise TransferCancelled("接続がキャンセルされました。")
+            return self.home_path
         except SFTPError:
-            self._close_quietly(transport)
+            self._close_connection(sftp, transport)
             raise
         except Exception as exc:  # noqa: BLE001
-            self._close_quietly(transport)
+            self._close_connection(sftp, transport)
+            if _is_cancelled():
+                # disconnect による transport クローズで起きたエラーは
+                # 接続失敗ではなくキャンセルとして知らせる
+                raise TransferCancelled("接続がキャンセルされました。") from exc
             raise self._translate_error(exc, hostname, port) from exc
-
-        self.transport, self.sftp = transport, sftp
-        self.connected = True
-        self.current_host, self.current_port = hostname, port
-        self.home_path = self.current_path = home or "/"
-        return self.home_path
+        finally:
+            with self._lock:
+                if generation == self._generation:
+                    self._connecting = False
+                if transport is not None and self._pending_transport is transport:
+                    self._pending_transport = None
 
     @staticmethod
     def _authenticate(transport, username: str, password: Optional[str], pkey) -> None:
@@ -383,25 +474,51 @@ class SFTPManager:
             except Exception:  # noqa: BLE001
                 pass
 
-    def disconnect(self) -> None:
-        """接続を安全に切断する"""
-        if self.sftp is not None:
-            try:
-                self.sftp.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self.sftp = None
-        self._close_quietly(self.transport)
+    def _detach_connection_locked(self):
+        """ロック保持中に接続状態を切り離し、(sftp, transport) を返す。"""
+        sftp, transport = self.sftp, self.transport
+        self.sftp = None
         self.transport = None
         self.connected = False
         self.current_host = ""
         self.current_port = 0
         self.home_path = self.current_path = "/"
+        return sftp, transport
+
+    @classmethod
+    def _close_connection(cls, sftp, transport) -> None:
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:  # noqa: BLE001
+                pass
+        cls._close_quietly(transport)
+
+    def disconnect(self) -> None:
+        """接続を安全に切断する。
+
+        別スレッドで connect / list_dir が実行中でも呼べる。接続処理中
+        ならキャンセルフラグを立て、接続中の transport を閉じて中断
+        させる (connect 側は完了後にキャンセル済みなら接続を閉じて
+        リークしない)。list_dir 実行中なら sftp を閉じることで中断し、
+        list_dir 側は結果を捨ててキャンセルとして知らせる。
+        """
+        with self._lock:
+            self._cancel_requested = True
+            self._generation += 1
+            sftp, transport = self._detach_connection_locked()
+            pending = self._pending_transport
+            self._pending_transport = None
+        # クローズはロックの外で行う (相手スレッドの後始末を待たせない)
+        self._close_connection(sftp, transport)
+        if pending is not None and pending is not transport:
+            self._close_quietly(pending)
 
     def _require_sftp(self):
-        if self.sftp is None or not self.connected:
-            raise SFTPError("SFTP サーバーに接続されていません。")
-        return self.sftp
+        with self._lock:
+            if self.sftp is None or not self.connected:
+                raise SFTPError("SFTP サーバーに接続されていません。")
+            return self.sftp
 
     # ==================================================================
     # 一覧
@@ -421,17 +538,30 @@ class SFTPManager:
         return posixpath.normpath(posixpath.join(self.current_path, remote_path))
 
     def list_dir(self, remote_path: Optional[str] = None) -> list:
-        """リモートのフォルダの一覧（フォルダが先、名前順）を返す。成功したときだけ現在のパスを更新する。"""
-        sftp = self._require_sftp()
-        path = self._resolve(remote_path)
+        """リモートのフォルダの一覧（フォルダが先、名前順）を返す。成功したときだけ現在のパスを更新する。
+
+        実行中に別スレッドから disconnect() された場合は、結果を捨てて
+        TransferCancelled を送出する (切断後に現在のパスを更新しない)。
+        """
+        with self._lock:
+            sftp = self._require_sftp()
+            generation = self._generation
+            path = self._resolve(remote_path)
         try:
             attrs = sftp.listdir_attr(path)
         except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                disconnected = generation != self._generation or self.sftp is not sftp
+            if disconnected:
+                raise TransferCancelled("切断されたため一覧取得を中止しました。") from exc
             raise SFTPError(f"フォルダを読み込めません ({path}): {exc}") from exc
 
         entries = [self._make_entry(sftp, path, a) for a in attrs if a.filename not in (".", "..")]
         entries.sort(key=lambda e: (not e.is_dir, e.name.casefold()))
-        self.current_path = path
+        with self._lock:
+            if generation != self._generation or self.sftp is not sftp:
+                raise TransferCancelled("切断されたため一覧取得を中止しました。")
+            self.current_path = path
         return entries
 
     @staticmethod

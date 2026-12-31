@@ -135,6 +135,20 @@ class BatchRenameDialog(QDialog):
 
         self.update_preview()
 
+    def _parse_start_number(self):
+        """連番の開始番号を検証して返す。不正 (非数値・負数・空) なら None。
+
+        数字だけを受け付ける (符号・小数・空白混じりは不可)。前後の
+        空白は許す。桁数が極端に多い入力は int 変換の上限で弾く。
+        """
+        text = self.txt_replace.text().strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
     def generate_new_name(self, original_name, index):
         ext = os.path.splitext(original_name)[1]
         stem = os.path.splitext(original_name)[0]
@@ -150,10 +164,11 @@ class BatchRenameDialog(QDialog):
 
         elif mode == 1:  # 連番
             prefix = self.txt_find.text()
-            try:
-                start_num = int(self.txt_replace.text() or 1)
-            except ValueError:
-                start_num = 1
+            start_num = self._parse_start_number()
+            if start_num is None:
+                # 不正な開始番号では勝手に 1 としてプレビューしない
+                # (実行時に警告する)。元の名前のまま表示する
+                return original_name
             num_str = f"{start_num + index:03d}"  # 3桁の連番 (001, 002...)
             return f"{prefix}{num_str}{ext}"
 
@@ -216,6 +231,16 @@ class BatchRenameDialog(QDialog):
         return entries
 
     def update_preview(self):
+        # 連番モードで開始番号が不正なら入力欄を赤枠で示す
+        # (空欄は入力途中として扱い、赤くしない)
+        if self.mode_combo.currentIndex() == 1:
+            invalid = (
+                bool(self.txt_replace.text().strip())
+                and self._parse_start_number() is None
+            )
+            self.txt_replace.setStyleSheet(
+                "border: 1px solid #d32f2f;" if invalid else ""
+            )
         plan = self._build_plan()
         self.preview_table.setRowCount(len(plan))
         for i, (path, orig_name, new_name, error) in enumerate(plan):
@@ -229,8 +254,35 @@ class BatchRenameDialog(QDialog):
                 new_item.setForeground(Qt.darkGreen)
             self.preview_table.setItem(i, 1, new_item)
 
+    def _warn_plain(self, title, text):
+        """ファイル名を含む警告をプレーンテキストで出す。
+
+        ファイル名に <b> のような文字列が含まれていても、HTML として
+        解釈させない (表示が崩れたりリンク化したりするのを防ぐ)。
+        """
+        box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.exec()
+
     def execute_rename(self):
-        plan = self._build_plan()
+        if self.mode_combo.currentIndex() == 1 and self._parse_start_number() is None:
+            self._warn_plain(
+                "開始番号が不正です",
+                "開始番号には 0 以上の整数を入力してください。\n"
+                "（数字以外や負の数は使えません）",
+            )
+            self.txt_replace.setFocus()
+            self.txt_replace.selectAll()
+            return
+        try:
+            plan = self._build_plan()
+        except (OSError, ValueError) as exc:
+            logger.exception("一括リネームの計画作成に失敗しました")
+            self._warn_plain(
+                "リネームできません",
+                f"リネームの準備に失敗しました:\n{exc}",
+            )
+            return
 
         # 検証で弾かれたものがあれば、1件もリネームせずに理由を示す
         invalid = [e for e in plan if e[3] is not None]
@@ -238,8 +290,8 @@ class BatchRenameDialog(QDialog):
             lines = [f"{e[1]} ➔ {e[2]}: {e[3]}" for e in invalid[:10]]
             if len(invalid) > 10:
                 lines.append(f"…他 {len(invalid) - 10} 件")
-            QMessageBox.warning(
-                self, "リネームできません",
+            self._warn_plain(
+                "リネームできません",
                 "次の項目に問題があるため、リネームを実行しませんでした:\n" + "\n".join(lines))
             return
 
@@ -277,13 +329,33 @@ class BatchRenameDialog(QDialog):
                     QMessageBox.Ok,
                     self,
                 )
+                box.setTextFormat(Qt.PlainText)
                 box.setDetailedText("\n".join(lines))
                 box.exec()
             else:
-                QMessageBox.warning(
-                    self, "リネームに失敗しました",
+                self._warn_plain(
+                    "リネームに失敗しました",
                     f"{exc}\n\nすべての項目を元の名前に戻しました。")
             return  # エラー時はダイアログを閉じず、状況を確認できるようにする
+        except (OSError, ValueError) as exc:
+            # 対象が消えていた (FileNotFoundError)・権限不足
+            # (PermissionError) など、BatchRenameError 以外の失敗も
+            # 無言で落とさずダイアログで知らせる
+            logger.exception("一括リネームに失敗しました")
+            self._warn_plain(
+                "リネームに失敗しました",
+                f"リネームに失敗しました:\n{exc}\n\n"
+                "ファイルが移動・削除されていないか、"
+                "他のアプリで開かれていないか確認してください。",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - 想定外も無言で落とさない
+            logger.exception("一括リネームで予期しないエラーが発生しました")
+            self._warn_plain(
+                "リネームに失敗しました",
+                f"予期しないエラーが発生しました:\n{exc}",
+            )
+            return
         QMessageBox.information(
             self, "成功", f"{len(renamed)}件のファイルを正常に一括リネームしました！")
         # 成功したら閉じる。古いファイル名のまま再実行して

@@ -1,4 +1,6 @@
-from PySide6.QtCore import QSettings, Qt
+import logging
+
+from PySide6.QtCore import QByteArray, QSettings, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,6 +24,8 @@ from ui.tree_sidebar import TreeSidebar
 
 BUTTON_STYLE = "font-weight: bold; padding: 6px;"
 
+logger = logging.getLogger("NextGenFiler.main_window")
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -44,22 +48,55 @@ class MainWindow(QMainWindow):
         return QSettings("KotaOkano", "NextGenFiler")
 
     def _restore_window_state(self):
+        """前回のウィンドウ状態を復元する。
+
+        設定値が壊れている (手作業で書き換えた・型が違う・範囲外など)
+        場合でも起動を止めないよう、項目ごとに型と範囲を検証し、
+        不正な項目だけを読み飛ばす。
+        """
         settings = self._settings()
+
         geometry = settings.value("window/geometry")
-        if geometry is not None:
-            self.restoreGeometry(geometry)
+        if isinstance(geometry, (QByteArray, bytes, bytearray)) and geometry:
+            try:
+                self.restoreGeometry(QByteArray(bytes(geometry)))
+            except (TypeError, ValueError):
+                logger.warning("保存されたウィンドウ位置を復元できませんでした")
+
         splitter_state = settings.value("window/splitter")
-        if splitter_state is not None:
-            self.splitter.restoreState(splitter_state)
+        if isinstance(splitter_state, (QByteArray, bytes, bytearray)) and splitter_state:
+            try:
+                self.splitter.restoreState(QByteArray(bytes(splitter_state)))
+            except (TypeError, ValueError):
+                logger.warning("保存されたペイン幅を復元できませんでした")
+
         two_pane_sizes = settings.value("window/two_pane_sizes", [])
         if isinstance(two_pane_sizes, (list, tuple)) and len(two_pane_sizes) == 3:
             try:
-                self._two_pane_sizes = [int(s) for s in two_pane_sizes]
+                sizes = [int(s) for s in two_pane_sizes]
             except (TypeError, ValueError):
+                sizes = []
+            # 0・負数・極端に大きい値は壊れた設定として捨てる
+            # (bool は int の一種なので明示的に除く)
+            if (
+                len(sizes) == 3
+                and all(0 < s <= 100_000 for s in sizes)
+                and not any(isinstance(s, bool) for s in two_pane_sizes)
+            ):
+                self._two_pane_sizes = sizes
+            else:
                 self._two_pane_sizes = None
-        if settings.value("window/single_pane", False, type=bool):
+
+        try:
+            single_pane = settings.value("window/single_pane", False, type=bool)
+        except (TypeError, ValueError):
+            single_pane = False
+        if single_pane:
             # 1ペイン表示は常に左ペインを表示する
-            self._set_single_pane(True)
+            try:
+                self._set_single_pane(True)
+            except Exception:  # noqa: BLE001 - 復元失敗で起動を止めない
+                logger.exception("1ペイン表示の復元に失敗しました")
 
     def closeEvent(self, event):
         if self.left_pane.has_running_worker() or self.right_pane.has_running_worker():

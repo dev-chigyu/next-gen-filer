@@ -1666,18 +1666,19 @@ class V196RegressionTests(FileOpsTestCase):
         with open(os.path.join(dest2, "a.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read(), "second-content")
 
-    def test_zip_case_collision_detected_and_not_overwritten(self):
+    def test_zip_case_collision_last_wins(self):
+        # v1.9.7: 大文字小文字だけ違う重複も最後のエントリ優先で統一。
+        # ZIP 内同士の重なりは衝突として報告せず、最後の1つだけ展開する
         archive = os.path.join(self.src, "case.zip")
         with file_ops.zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("a.txt", "lower")
             zf.writestr("A.TXT", "upper")
         conflicts = file_ops.find_zip_extract_conflicts(archive, self.dst)
-        self.assertIn("A.TXT", conflicts)
+        self.assertEqual(conflicts, [])
         file_ops.extract_zip(archive, self.dst)
-        names = os.listdir(self.dst)
-        self.assertEqual(len(names), 1)  # 静かに上書きされない
-        with open(os.path.join(self.dst, names[0]), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "lower")
+        self.assertEqual(os.listdir(self.dst), ["A.TXT"])
+        with open(os.path.join(self.dst, "A.TXT"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "upper")
 
     def test_extract_implicit_dir_over_existing_file(self):
         # 明示的な d/ 項目が無く、展開先に同名ファイル d がある場合
@@ -1801,6 +1802,438 @@ class V196RegressionTests(FileOpsTestCase):
         finally:
             os.chmod(target, 0o644)
 
+
+
+class V197CoreTests(FileOpsTestCase):
+    """v1.9.7 core: ZIP重複統一 / MOTW / リンク自己マージ / 権限復元 /
+    create_zip / known_hosts破損 / 認証プロンプト / サイズ計算 /
+    キャンセルAPI / SFTP競合。"""
+
+    def _make_zip(self, name, entries):
+        archive = os.path.join(self.src, name)
+        with file_ops.zipfile.ZipFile(archive, "w") as zf:
+            for arcname, data in entries:
+                zf.writestr(arcname, data)
+        return archive
+
+    # --- 1. ZIP 大文字小文字重複の統一 ---
+    def test_zip_case_duplicate_last_wins_everywhere(self):
+        archive = self._make_zip(
+            "case-dup.zip", [("a.txt", "lower"), ("A.TXT", "UPPER-content")]
+        )
+        entries = file_ops.list_zip_entries(archive)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].name, "A.TXT")
+        self.assertEqual(entries[0].size, len("UPPER-content"))
+        assessment = file_ops.evaluate_zip_entry(archive, "a.txt")
+        self.assertEqual(assessment.total_size, len("UPPER-content"))
+        self.assertEqual(assessment.display_name, "A.TXT")
+        single = os.path.join(self.root, "single")
+        os.makedirs(single)
+        out = file_ops.extract_zip_entry(archive, "a.txt", single)
+        self.assertEqual(os.path.basename(out), "A.TXT")
+        self.assertEqual(read(out), "UPPER-content")
+        file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(os.listdir(self.dst), ["A.TXT"])
+        self.assertEqual(read(os.path.join(self.dst, "A.TXT")), "UPPER-content")
+
+    def test_zip_file_vs_folder_collision_last_wins(self):
+        # ファイル a の後にフォルダ a/ : フォルダが勝つ
+        archive = self._make_zip("file-dir.zip", [("a", "file"), ("a/", "")])
+        entries = file_ops.list_zip_entries(archive)
+        self.assertEqual([(e.name, e.is_dir) for e in entries], [("a", True)])
+        with self.assertRaises(FileNotFoundError):
+            file_ops.extract_zip_entry(archive, "a", self.dst)
+        file_ops.extract_zip(archive, self.dst)
+        self.assertTrue(os.path.isdir(os.path.join(self.dst, "a")))
+        # フォルダ a/ の後にファイル a : ファイルが勝つ
+        archive2 = self._make_zip("dir-file.zip", [("a/", ""), ("a", "file-body")])
+        entries2 = file_ops.list_zip_entries(archive2)
+        self.assertEqual([(e.name, e.is_dir) for e in entries2], [("a", False)])
+        dst2 = os.path.join(self.root, "dst2")
+        os.makedirs(dst2)
+        file_ops.extract_zip(archive2, dst2)
+        self.assertEqual(read(os.path.join(dst2, "a")), "file-body")
+        single = os.path.join(self.root, "single2")
+        os.makedirs(single)
+        out = file_ops.extract_zip_entry(archive2, "a", single)
+        self.assertEqual(read(out), "file-body")
+
+    def test_zip_file_vs_child_collision_last_wins(self):
+        # a (ファイル) の後に a/b.txt : フォルダ a として b.txt が勝つ
+        archive = self._make_zip(
+            "file-child.zip", [("a", "file"), ("a/b.txt", "child")]
+        )
+        entries = file_ops.list_zip_entries(archive)
+        self.assertEqual([(e.name, e.is_dir) for e in entries], [("a", True)])
+        file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(read(os.path.join(self.dst, "a", "b.txt")), "child")
+        # a/b.txt の後に A (ファイル) : ファイルだけが残る
+        archive2 = self._make_zip(
+            "child-file.zip", [("a/b.txt", "child"), ("A", "file-body")]
+        )
+        entries2 = file_ops.list_zip_entries(archive2)
+        self.assertEqual([(e.name, e.is_dir) for e in entries2], [("A", False)])
+        dst2 = os.path.join(self.root, "dst2")
+        os.makedirs(dst2)
+        file_ops.extract_zip(archive2, dst2)
+        self.assertEqual(os.listdir(dst2), ["A"])
+        self.assertEqual(read(os.path.join(dst2, "A")), "file-body")
+
+    # --- 2. MOTW は差し替え前に付与し、失敗は例外 ---
+    def test_motw_applied_to_staging_before_swap(self):
+        archive = self._make_zip("motw.zip", [("a.txt", "data")])
+        seen = []
+
+        def fake_apply(path, data):
+            seen.append((path, os.path.exists(path),
+                         os.path.exists(os.path.join(self.dst, "a.txt"))))
+            return True
+
+        with mock.patch.object(
+            file_ops, "_read_zone_identifier", return_value=b"[ZoneTransfer]"
+        ), mock.patch.object(
+            file_ops, "_apply_zone_identifier", side_effect=fake_apply
+        ):
+            file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0][1])   # ステージング内ファイルが存在する
+        self.assertFalse(seen[0][2])  # まだ本来の場所へ移されていない
+        self.assertNotEqual(seen[0][0], os.path.join(self.dst, "a.txt"))
+
+    def test_motw_failure_aborts_extract_and_entry(self):
+        archive = self._make_zip("motw-fail.zip", [("a.txt", "data")])
+        with mock.patch.object(
+            file_ops, "_read_zone_identifier", return_value=b"[ZoneTransfer]"
+        ), mock.patch.object(
+            file_ops, "_apply_zone_identifier", return_value=False
+        ):
+            with self.assertRaises(OSError):
+                file_ops.extract_zip(archive, self.dst)
+            self.assertEqual(os.listdir(self.dst), [])  # 残骸も残らない
+            write(os.path.join(self.dst, "a.txt"), "old")
+            with self.assertRaises(OSError):
+                file_ops.extract_zip_entry(archive, "a.txt", self.dst)
+            self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+
+    # --- 3. リンク経由の自己マージ防止 ---
+    def test_resolve_dest_through_symlink_no_self_merge(self):
+        real_parent = os.path.join(self.root, "real")
+        os.makedirs(os.path.join(real_parent, "d"))
+        write(os.path.join(real_parent, "d", "a.txt"), "body")
+        link_parent = os.path.join(self.root, "link-parent")
+        try:
+            os.symlink(real_parent, link_parent)
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        dest, merging = file_ops._resolve_dest(
+            os.path.join(real_parent, "d"), link_parent, file_ops.CONFLICT_MERGE
+        )
+        self.assertFalse(merging)
+        self.assertNotEqual(
+            os.path.realpath(dest), os.path.realpath(os.path.join(real_parent, "d"))
+        )
+        result = file_ops.copy_item(
+            os.path.join(real_parent, "d"), link_parent,
+            on_conflict=file_ops.CONFLICT_MERGE,
+        )
+        self.assertEqual(read(os.path.join(result, "a.txt")), "body")
+        self.assertEqual(
+            read(os.path.join(real_parent, "d", "a.txt")), "body"
+        )
+
+    # --- 4. rmtree で変更した親フォルダ権限の復元 ---
+    def test_rmtree_restores_parent_mode(self):
+        import stat as stat_mod
+
+        parent = os.path.join(self.root, "parent")
+        tree = os.path.join(parent, "tree")
+        os.makedirs(tree)
+        os.chmod(parent, 0o555)
+        try:
+            def fake_rmtree(path, onexc=None, onerror=None):
+                handler = onexc or onerror
+                handler(os.rmdir, path, None)
+
+            with mock.patch.object(file_ops.shutil, "rmtree", fake_rmtree):
+                file_ops._rmtree(tree)
+            self.assertFalse(os.path.exists(tree))
+            self.assertEqual(
+                stat_mod.S_IMODE(os.stat(parent).st_mode), 0o555
+            )
+            # 削除に失敗した場合も親の権限は戻る
+            os.makedirs(tree)
+
+            def failing_rmtree(path, onexc=None, onerror=None):
+                handler = onexc or onerror
+
+                def boom(_path):
+                    raise OSError("locked")
+
+                handler(boom, path, None)
+
+            with mock.patch.object(file_ops.shutil, "rmtree", failing_rmtree):
+                with self.assertRaises(OSError):
+                    file_ops._rmtree(tree)
+            self.assertEqual(
+                stat_mod.S_IMODE(os.stat(parent).st_mode), 0o555
+            )
+        finally:
+            os.chmod(parent, 0o755)
+
+    # --- 5. create_zip: 直指定リンク拒否 / 1980年以前の日時 ---
+    def test_create_zip_rejects_direct_symlink(self):
+        write(os.path.join(self.src, "a.txt"), "a")
+        os.makedirs(os.path.join(self.src, "d"))
+        link_file = os.path.join(self.src, "link.txt")
+        link_dir = os.path.join(self.src, "link-dir")
+        try:
+            os.symlink(os.path.join(self.src, "a.txt"), link_file)
+            os.symlink(os.path.join(self.src, "d"), link_dir)
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        for link in (link_file, link_dir):
+            with self.assertRaises(ValueError, msg=link):
+                file_ops.create_zip([link], self.dst)
+        self.assertEqual(os.listdir(self.dst), [])
+
+    def test_create_zip_pre_1980_mtime(self):
+        p = os.path.join(self.src, "old.txt")
+        write(p, "old-body")
+        try:
+            os.utime(p, (0, 0))  # 1970-01-01
+        except OSError:
+            self.skipTest("古い日時を設定できない環境")
+        archive = file_ops.create_zip([p], self.dst)
+        with file_ops.zipfile.ZipFile(archive) as zf:
+            info = zf.infolist()[0]
+            self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+            self.assertEqual(zf.read(info.filename), b"old-body")
+
+    # --- 6. known_hosts 破損 (UTF-8 で読めない) ---
+    def test_known_hosts_undecodable_backed_up_and_empty(self):
+        from core.known_hosts import KnownHosts, STATUS_UNKNOWN
+
+        path = os.path.join(self.root, "known_hosts")
+        with open(path, "wb") as f:
+            f.write(b"\xff\xfe broken \x80\x81")
+        kh = KnownHosts(path)
+        with self.assertLogs("NextGenFiler", level="WARNING"):
+            status = kh.status("example.com", 22, "ssh-ed25519", b"key")
+        self.assertEqual(status, STATUS_UNKNOWN)
+        self.assertFalse(os.path.exists(path))
+        backup = path + ".corrupt"
+        self.assertTrue(os.path.exists(backup))
+        with open(backup, "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xfe broken \x80\x81")
+        # 退避後は通常通り保存できる
+        kh.add("example.com", 22, "ssh-ed25519", b"key")
+        self.assertEqual(
+            kh.status("example.com", 22, "ssh-ed25519", b"key"), "known"
+        )
+
+    # --- 7. パスワード変更プロンプト ---
+    def test_keyboard_interactive_password_change_prompts(self):
+        from core.network_fs import keyboard_interactive_responses
+
+        for prompt in (
+            "New password: ", "Old password: ", "Current password: ",
+            "Enter new password: ", "Retype new password: ",
+            "Confirm password: ", "Your password expired. New password: ",
+            "新しいパスワード: ", "現在のパスワード: ",
+        ):
+            self.assertEqual(
+                keyboard_interactive_responses([(prompt, False)], "secret"),
+                [""],
+                prompt,
+            )
+        # 変更手続き一式でも現行パスワードをどこにも返さない
+        self.assertEqual(
+            keyboard_interactive_responses(
+                [("Old password: ", False), ("New password: ", False),
+                 ("Retype new password: ", False)],
+                "secret",
+            ),
+            ["", "", ""],
+        )
+        # 通常のパスワード要求は従来通り
+        self.assertEqual(
+            keyboard_interactive_responses([("Password: ", False)], "secret"),
+            ["secret"],
+        )
+
+    # --- 8. FolderSizeWorker / retain_worker ---
+    def test_folder_size_worker_walk_error_is_failure(self):
+        try:
+            from core.size_worker import FolderSizeWorker
+        except ImportError:
+            self.skipTest("PySide6 が無い環境")
+        worker = FolderSizeWorker(os.path.join(self.root, "missing"))
+        failed = []
+        calculated = []
+        worker.size_failed.connect(lambda p, r: failed.append((p, r)))
+        worker.size_calculated.connect(lambda p, s: calculated.append((p, s)))
+        worker.run()
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(calculated, [])
+
+    def test_retain_worker_queued_connection(self):
+        try:
+            from PySide6.QtCore import Qt
+
+            from core import size_worker
+        except ImportError:
+            self.skipTest("PySide6 が無い環境")
+        worker = mock.Mock()
+        worker.isFinished.return_value = False
+        try:
+            size_worker.retain_worker(worker)
+            worker.finished.connect.assert_called_once()
+            args = worker.finished.connect.call_args[0]
+            self.assertEqual(args[1], Qt.QueuedConnection)
+            with size_worker._LIVE_WORKERS_LOCK:
+                self.assertIn(worker, size_worker._LIVE_WORKERS)
+        finally:
+            with size_worker._LIVE_WORKERS_LOCK:
+                size_worker._LIVE_WORKERS.discard(worker)
+
+    # --- 9. キャンセルAPI / リンクskip ---
+    def test_cancel_callbacks(self):
+        archive = self._make_zip("cancel.zip", [("a.txt", "a")])
+        cancelled = lambda: True  # noqa: E731
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.evaluate_zip_archive(archive, self.dst, is_cancelled=cancelled)
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.find_zip_extract_conflicts(
+                archive, self.dst, is_cancelled=cancelled
+            )
+        with self.assertRaises(file_ops.OperationCancelled):
+            file_ops.find_items_with_named_streams(
+                [self.src], is_cancelled=cancelled
+            )
+        # キャンセルしなければ従来通り
+        self.assertEqual(
+            file_ops.find_zip_extract_conflicts(
+                archive, self.dst, is_cancelled=lambda: False
+            ),
+            [],
+        )
+
+    def test_find_items_with_named_streams_skips_links(self):
+        write(os.path.join(self.src, "real.txt"), "x")
+        write(os.path.join(self.src, "target-dir", "inner.txt"), "y")
+        link_file = os.path.join(self.src, "link.txt")
+        link_dir = os.path.join(self.src, "link-dir")
+        try:
+            os.symlink(os.path.join(self.src, "real.txt"), link_file)
+            os.symlink(os.path.join(self.src, "target-dir"), link_dir)
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        seen = []
+
+        def fake_list(path):
+            seen.append(path)
+            return []
+
+        with mock.patch.object(file_ops.os, "name", "nt"), mock.patch.object(
+            file_ops, "list_named_streams", side_effect=fake_list
+        ):
+            result = file_ops.find_items_with_named_streams([self.src, link_file])
+        self.assertEqual(result, [])
+        self.assertNotIn(link_file, seen)
+        self.assertNotIn(link_dir, seen)
+        self.assertFalse(any(p.startswith(link_dir) for p in seen))
+        self.assertIn(os.path.join(self.src, "real.txt"), seen)
+
+    # --- 10. SFTP disconnect と connect / list_dir の競合 ---
+    def test_sftp_disconnect_during_connect(self):
+        import threading
+
+        from core.known_hosts import STATUS_KNOWN
+        from core.network_fs import SFTPManager, TransferCancelled
+
+        mgr = SFTPManager(os.path.join(self.root, "known_hosts"))
+        started = threading.Event()
+        release = threading.Event()
+        fake_transport = mock.Mock()
+        fake_key = mock.Mock()
+        fake_key.get_name.return_value = "ssh-ed25519"
+        fake_key.asbytes.return_value = b"key"
+
+        def fake_open(hostname, port, timeout, on_transport=None):
+            if on_transport is not None:
+                on_transport(fake_transport)
+            started.set()
+            release.wait(5)
+            return fake_transport, fake_key
+
+        errors = []
+
+        def run_connect():
+            try:
+                mgr.connect("example.com", 22, "user", "secret")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(mgr, "_open_transport", side_effect=fake_open), \
+                mock.patch.object(mgr, "host_key_status", return_value=STATUS_KNOWN), \
+                mock.patch.object(mgr, "_authenticate", lambda *a: None):
+            thread = threading.Thread(target=run_connect)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            mgr.disconnect()
+            # 接続中の transport が閉じられて中断される
+            fake_transport.close.assert_called()
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TransferCancelled)
+        self.assertFalse(mgr.connected)
+        self.assertIsNone(mgr.sftp)
+        self.assertIsNone(mgr.transport)
+
+    def test_sftp_disconnect_during_list_dir(self):
+        import threading
+
+        from core.network_fs import SFTPManager, TransferCancelled
+
+        mgr = SFTPManager(os.path.join(self.root, "known_hosts"))
+        started = threading.Event()
+        release = threading.Event()
+        fake_sftp = mock.Mock()
+
+        def fake_listdir(path):
+            started.set()
+            release.wait(5)
+            return []
+
+        fake_sftp.listdir_attr.side_effect = fake_listdir
+        mgr.sftp = fake_sftp
+        mgr.transport = mock.Mock()
+        mgr.connected = True
+        mgr.home_path = mgr.current_path = "/home/user"
+
+        errors = []
+
+        def run_list():
+            try:
+                mgr.list_dir("/other")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_list)
+        thread.start()
+        self.assertTrue(started.wait(5))
+        mgr.disconnect()
+        fake_sftp.close.assert_called()
+        release.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TransferCancelled)
+        self.assertEqual(mgr.current_path, "/")
+        self.assertFalse(mgr.connected)
 
 
 if __name__ == "__main__":

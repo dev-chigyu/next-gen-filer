@@ -1,15 +1,18 @@
 import logging
 import os
+import threading
 import time
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 
 logger = logging.getLogger("NextGenFiler.size_worker")
 
 # 実行中のワーカーを保持するレジストリ。親ウィジェットが先に閉じても、
 # 実行中の QThread が破棄されてクラッシュしないよう、finished を
-# 受け取るまでここで参照を持ち続ける
+# 受け取るまでここで参照を持ち続ける。複数スレッドから触られるため
+# ロックで保護する
 _LIVE_WORKERS: set = set()
+_LIVE_WORKERS_LOCK = threading.Lock()
 
 
 def retain_worker(worker):
@@ -23,18 +26,21 @@ def retain_worker(worker):
     if worker is None:
         return
     worker.setParent(None)
-    if worker in _LIVE_WORKERS:
-        return
-    _LIVE_WORKERS.add(worker)
+    with _LIVE_WORKERS_LOCK:
+        if worker in _LIVE_WORKERS:
+            return
+        _LIVE_WORKERS.add(worker)
 
     def _release(w=worker):
-        _LIVE_WORKERS.discard(w)
+        with _LIVE_WORKERS_LOCK:
+            _LIVE_WORKERS.discard(w)
         w.deleteLater()
 
     # 先に finished へ接続してから終了済みか確認する。逆順だと、
     # 確認と接続の間に終了したワーカーの finished を取りこぼして
-    # レジストリに永久に残る (TOCTOU)
-    worker.finished.connect(_release)
+    # レジストリに永久に残る (TOCTOU)。finished はワーカースレッドから
+    # 発火するため、解放処理はキュー接続で受け側スレッドへ回す
+    worker.finished.connect(_release, Qt.QueuedConnection)
     if worker.isFinished():
         _release()
 
@@ -47,7 +53,9 @@ def wait_for_retained_workers(timeout_seconds: float = 5.0):
     時間内に終わらなかったワーカーはログに残して終了を優先する。
     """
     deadline = time.monotonic() + timeout_seconds
-    for worker in list(_LIVE_WORKERS):
+    with _LIVE_WORKERS_LOCK:
+        workers = list(_LIVE_WORKERS)
+    for worker in workers:
         for method_name in ("cancel", "stop"):
             method = getattr(worker, method_name, None)
             if callable(method):
@@ -56,7 +64,7 @@ def wait_for_retained_workers(timeout_seconds: float = 5.0):
                 except Exception:  # noqa: BLE001 - 終了処理は止めない
                     pass
                 break
-    for worker in list(_LIVE_WORKERS):
+    for worker in workers:
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms <= 0 or not worker.wait(remaining_ms):
             logger.warning(
@@ -64,7 +72,8 @@ def wait_for_retained_workers(timeout_seconds: float = 5.0):
                 worker,
             )
             continue
-        _LIVE_WORKERS.discard(worker)
+        with _LIVE_WORKERS_LOCK:
+            _LIVE_WORKERS.discard(worker)
         worker.deleteLater()
 
 
@@ -86,8 +95,16 @@ class FolderSizeWorker(QThread):
     def run(self):
         total_size = 0
         incomplete = None  # 読めなかった項目の理由 (あれば合計は不完全)
+
+        def _on_walk_error(exc: OSError) -> None:
+            # 読めないサブフォルダがあると合計は不完全。黙って正常値に
+            # せず、size_failed として知らせる
+            nonlocal incomplete
+            if incomplete is None:
+                incomplete = str(exc)
+
         try:
-            for root, dirs, files in os.walk(self.path):
+            for root, dirs, files in os.walk(self.path, onerror=_on_walk_error):
                 if self._cancelled:
                     return
                 # ジャンクション / リンク先の実体は数えない
