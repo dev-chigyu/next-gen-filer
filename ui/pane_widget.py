@@ -127,6 +127,16 @@ SEARCH_INPUT_STYLE = """
 
 STATUS_STYLE = "color: #aaa; padding: 4px; font-size: 12px;"
 
+def _format_timestamp(value, fmt="%Y/%m/%d %H:%M") -> str:
+    """タイムスタンプを表示用文字列にする。極端な値でも落ちない。"""
+    if not value:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(value).strftime(fmt)
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
 def start_folder_size_worker(path: str, callback):
     """フォルダの合計サイズを別スレッドで数え、callback(path, size) で返す。
 
@@ -149,6 +159,8 @@ def start_folder_size_worker(path: str, callback):
             callback(done_path, size)
 
     worker.size_calculated.connect(_done)
+    # 不完全な合計は size=-1 として知らせる (正常値と誤認させない)
+    worker.size_failed.connect(lambda p, _reason: _done(p, -1))
     retain_worker(worker)  # 開始前に保持し、即終了しても取りこぼさない
     worker.start()
     return worker
@@ -864,10 +876,7 @@ class FileTab(QWidget):
         size_item.setEditable(False)
         type_item = QStandardItem(type_text)
         type_item.setEditable(False)
-        date_item = QStandardItem(
-            datetime.datetime.fromtimestamp(modified).strftime("%Y/%m/%d %H:%M")
-            if modified else ""
-        )
+        date_item = QStandardItem(_format_timestamp(modified))
         date_item.setEditable(False)
         location_item = QStandardItem(native(location))
         location_item.setEditable(False)
@@ -1150,10 +1159,16 @@ class FileOperationWorker(QThread):
     def run(self):
         self._index = 0
         total_items = max(1, len(self.paths))
+        last_percent = -1
 
         def byte_progress(done_bytes: int, total_bytes: int):
+            # パーセントが変わったときだけ通知する (シグナル連射防止)
+            nonlocal last_percent
             fraction = (done_bytes / total_bytes) if total_bytes else 1.0
-            self.overall.emit(min(100, int((self._index + fraction) / total_items * 100)))
+            percent = min(100, int((self._index + fraction) / total_items * 100))
+            if percent != last_percent:
+                last_percent = percent
+                self.overall.emit(percent)
 
         def item_progress(index: int, total: int, name: str):
             self._index = index
@@ -1208,8 +1223,14 @@ class ArchiveWorker(QThread):
     def run(self):
         is_cancelled = lambda: self._cancelled  # noqa: E731
 
+        last_percent = -1
+
         def progress(done_bytes: int, total_bytes: int):
-            self.progressed.emit(int(done_bytes / total_bytes * 100) if total_bytes else 100)
+            nonlocal last_percent
+            percent = int(done_bytes / total_bytes * 100) if total_bytes else 100
+            if percent != last_percent:
+                last_percent = percent
+                self.progressed.emit(percent)
 
         try:
             if self.kind == "compress":
@@ -1230,6 +1251,37 @@ class ArchiveWorker(QThread):
             return
         except Exception as exc:  # noqa: BLE001
             self.done.emit((False, str(exc) or type(exc).__name__))
+            return
+        self.done.emit((True, result))
+
+
+class _CallableWorker(QThread):
+    """重い確認処理 (ADS 走査・ZIP 検査等) を UI スレッド外で実行する。
+
+    結果は done シグナルで (成功したか, 戻り値 or 例外) として返す。
+    キャンセルは結果を捨てる形で効く (処理自体は途中で止まらない
+    場合があるが、UI は固まらない)。
+    """
+
+    done = Signal(object)
+
+    def __init__(self, func, parent=None):
+        super().__init__(parent)
+        self._func = func
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    @property
+    def cancelled(self):
+        return self._cancelled
+
+    def run(self):
+        try:
+            result = self._func()
+        except Exception as exc:  # noqa: BLE001 - UI 側で表示する
+            self.done.emit((False, exc))
             return
         self.done.emit((True, result))
 
@@ -1310,8 +1362,9 @@ class PropertiesDialog(QDialog):
         form.addRow("サイズ:", self._size_label)
 
         try:
-            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
-            mtime_text = mtime.strftime("%Y-%m-%d %H:%M:%S")
+            mtime_text = _format_timestamp(
+                os.path.getmtime(path), "%Y-%m-%d %H:%M:%S"
+            ) or "不明"
         except OSError:
             mtime_text = "不明"
         form.addRow("更新日時:", QLabel(mtime_text))
@@ -1324,6 +1377,9 @@ class PropertiesDialog(QDialog):
             start_folder_size_worker(path, self._on_size_ready)
 
     def _on_size_ready(self, _path, size):
+        if size < 0:
+            self._size_label.setText("計算できませんでした（読めない項目があります）")
+            return
         self._size_label.setText(f"{file_ops.format_size(size)}（フォルダ内の合計）")
 
 
@@ -1355,6 +1411,8 @@ class PaneWidget(QWidget):
         self._archive_worker: "ArchiveWorker | None" = None
         self._archive_progress: "QProgressDialog | None" = None
         self._archive_kind = ""
+        self._check_worker = None  # ADS 走査 / ZIP 検査のワーカー
+        self._check_progress = None
         self.init_ui()
 
     # ==================================================================
@@ -1616,14 +1674,28 @@ class PaneWidget(QWidget):
             return
         settings = self._settings()
         prefix = self._settings_prefix()
-        self.show_hidden = bool(settings.value(f"{prefix}/show_hidden", False, type=bool))
+        # 設定が壊れていても起動できるよう、変換失敗は既定値に倒す
+        try:
+            self.show_hidden = bool(
+                settings.value(f"{prefix}/show_hidden", False, type=bool)
+            )
+        except (TypeError, ValueError):
+            self.show_hidden = False
         widths = settings.value(f"{prefix}/column_widths", [])
         if widths:
-            self._view_widths = [int(w) for w in widths]
+            try:
+                self._view_widths = [int(w) for w in widths]
+            except (TypeError, ValueError):
+                self._view_widths = None
         column = settings.value(f"{prefix}/sort_column", None)
         if column is not None:
-            order = Qt.SortOrder(settings.value(f"{prefix}/sort_order", 0, type=int))
-            self._view_sort = (int(column), order)
+            try:
+                order = Qt.SortOrder(
+                    settings.value(f"{prefix}/sort_order", 0, type=int)
+                )
+                self._view_sort = (int(column), order)
+            except (TypeError, ValueError):
+                self._view_sort = None
 
         paths = settings.value(f"{prefix}/tabs", [])
         if isinstance(paths, str):
@@ -1637,8 +1709,11 @@ class PaneWidget(QWidget):
         if paths:
             for saved in paths:
                 self.add_new_tab(self._restorable_path(saved))
-            current = settings.value(f"{prefix}/current_tab", 0, type=int)
-            if 0 <= current < self.tab_widget.count():
+            try:
+                current = settings.value(f"{prefix}/current_tab", 0, type=int)
+            except (TypeError, ValueError):
+                current = 0
+            if isinstance(current, int) and 0 <= current < self.tab_widget.count():
                 self.tab_widget.setCurrentIndex(current)
         else:
             self.add_new_tab("")
@@ -2028,6 +2103,11 @@ class PaneWidget(QWidget):
         ".com", ".vbs", ".js", ".jse", ".wsf", ".hta", ".jar",
         ".url", ".pif", ".cpl", ".reg", ".chm", ".msc", ".py", ".pyw",
         ".sh", ".svg", ".html", ".htm",
+        # ディスクイメージ・マクロ付き Office・スクリプト等も確認対象にする
+        ".iso", ".img", ".vhd", ".vhdx", ".xlsm", ".docm", ".pptm",
+        ".xll", ".vbe", ".vb", ".ws", ".wsc", ".wsh", ".scf", ".inf",
+        ".mht", ".mhtml", ".library-ms", ".search-ms", ".settingcontent-ms",
+        ".diagcab", ".appref-ms", ".application", ".xbap", ".ps1xml", ".psc1",
     )
 
     def _open_archive_entry(self, archive: str, inner: str):
@@ -2313,6 +2393,9 @@ class PaneWidget(QWidget):
         tab = self.current_tab()
         if tab is None or tab.selected_paths() != [path]:
             return  # 選択が変わっていたら古い結果は捨てる
+        if size < 0:
+            self.set_status("選択中: フォルダ 1個  |  合計サイズ: 計算できませんでした")
+            return
         self.set_status(f"選択中: フォルダ 1個  |  合計サイズ: {file_ops.format_size(size)}")
 
     # ==================================================================
@@ -2445,81 +2528,118 @@ class PaneWidget(QWidget):
             return
         self._extract_with_warning_check(archive, dest_dir)
 
+    def _run_check_async(self, label: str, func, on_done):
+        """重い確認処理をワーカースレッドで実行し、結果を on_done(ok, value) へ渡す。
+
+        進捗ダイアログ (不定形) を出し、キャンセルしたら結果を捨てる。
+        UI スレッドで再帰走査や ZIP 検査をして固まるのを防ぐ。
+        """
+        if self._check_worker is not None:
+            self.set_status("別の確認処理が実行中です。完了までお待ちください。")
+            return False
+        progress = QProgressDialog(label, "キャンセル", 0, 0, self)
+        progress.setWindowTitle("確認中")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(400)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        worker = _CallableWorker(func, self)
+
+        def _finished(outcome):
+            if self._check_worker is not worker:
+                return  # 古いワーカーの結果は捨てる
+            self._check_worker = None
+            self._check_progress = None
+            progress.reset()
+            progress.hide()
+            progress.deleteLater()
+            worker.wait()
+            worker.deleteLater()
+            if worker.cancelled:
+                self.set_status("キャンセルしました")
+                return
+            on_done(*outcome)
+
+        worker.done.connect(_finished)
+        progress.canceled.connect(worker.cancel)
+        self._check_worker, self._check_progress = worker, progress
+        worker.start()
+        return True
+
     def _extract_with_warning_check(self, archive: str, dest_dir: str):
         """警告が必要な ZIP なら確認ダイアログを出してから展開する。
 
-        通常の ZIP では何も聞かずにそのまま展開する。
+        通常の ZIP では何も聞かずにそのまま展開する。警告評価と
+        同名項目の確認は項目数が多いと重いため、ワーカースレッドで
+        行い、結果を受けてからダイアログを出す。
         """
         if self._archive_worker is not None or self._worker is not None:
             self.set_status("別の処理が実行中です。完了までお待ちください。")
             return
-        try:
+
+        def _check():
             assessment = file_ops.evaluate_zip_archive(archive, dest_dir)
-        except Exception as exc:  # noqa: BLE001
-            self._warn(f"ZIP を開けませんでした:\n{exc}")
-            return
-        allow_oversize = False
-        if assessment.needs_warning:
-            if is_zip_warning_suppressed(archive) and not assessment.exceeds_free_space:
-                allow_oversize = True
-            else:
-                dialog = ZipWarningDialog(assessment, dest_dir, self)
-                dialog.exec()
-                if dialog.result_action == RESULT_PREVIEW:
-                    self._open_archive(archive)
-                    return
-                if dialog.result_action != RESULT_EXTRACT:
+            conflicts = file_ops.find_zip_extract_conflicts(archive, dest_dir)
+            return assessment, conflicts
+
+        def _checked(ok, value):
+            if not ok:
+                self._warn(f"ZIP を確認できませんでした:\n{value}")
+                return
+            assessment, conflicts = value
+            allow_oversize = False
+            if assessment.needs_warning:
+                if is_zip_warning_suppressed(archive) and not assessment.exceeds_free_space:
+                    allow_oversize = True
+                else:
+                    dialog = ZipWarningDialog(assessment, dest_dir, self)
+                    dialog.exec()
+                    if dialog.result_action == RESULT_PREVIEW:
+                        self._open_archive(archive)
+                        return
+                    if dialog.result_action != RESULT_EXTRACT:
+                        self.set_status("展開を中止しました")
+                        return
+                    if dialog.remember_requested:
+                        remember_zip_warning(archive)
+                    allow_oversize = True
+            # 同名の既存項目がある場合だけ、置き換えるか確認する
+            on_conflict = file_ops.ZIP_CONFLICT_SKIP
+            if conflicts:
+                listing = "\n".join(f"  ・{name}" for name in conflicts[:5])
+                if len(conflicts) > 5:
+                    listing += f"\n  …ほか {len(conflicts) - 5} 件"
+                box = QMessageBox(
+                    QMessageBox.Question,
+                    "同名の項目があります",
+                    f"展開先に同名の項目が {len(conflicts)} 件あります。\n"
+                    f"どうしますか？\n\n{listing}",
+                    QMessageBox.NoButton,
+                    self,
+                )
+                replace_btn = box.addButton("置き換える", QMessageBox.AcceptRole)
+                skip_btn = box.addButton("スキップして展開", QMessageBox.ActionRole)
+                box.addButton("中止", QMessageBox.RejectRole)
+                box.setDefaultButton(skip_btn)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is replace_btn:
+                    on_conflict = file_ops.ZIP_CONFLICT_OVERWRITE
+                elif clicked is skip_btn:
+                    on_conflict = file_ops.ZIP_CONFLICT_SKIP
+                else:
                     self.set_status("展開を中止しました")
                     return
-                if dialog.remember_requested:
-                    remember_zip_warning(archive)
-                allow_oversize = True
-        # 同名の既存項目がある場合だけ、置き換えるか確認する
-        # (衝突が無ければ従来通り何も聞かずに展開する)
-        on_conflict = file_ops.ZIP_CONFLICT_SKIP
-        try:
-            conflicts = file_ops.find_zip_extract_conflicts(archive, dest_dir)
-        except Exception as exc:  # noqa: BLE001
-            # 衝突を確認できないまま展開に進むと無確認上書きになりうるため、
-            # 知らせて中止する
-            self._warn(
-                "同名の項目があるか確認できなかったため、展開を中止しました:\n"
-                f"{exc}"
+            self._run_archive(
+                "extract",
+                [],
+                dest_dir,
+                archive=archive,
+                allow_oversize=allow_oversize,
+                on_conflict=on_conflict,
             )
-            return
-        if conflicts:
-            listing = "\n".join(f"  ・{name}" for name in conflicts[:5])
-            if len(conflicts) > 5:
-                listing += f"\n  …ほか {len(conflicts) - 5} 件"
-            box = QMessageBox(
-                QMessageBox.Question,
-                "同名の項目があります",
-                f"展開先に同名の項目が {len(conflicts)} 件あります。\n"
-                f"どうしますか？\n\n{listing}",
-                QMessageBox.NoButton,
-                self,
-            )
-            replace_btn = box.addButton("置き換える", QMessageBox.AcceptRole)
-            skip_btn = box.addButton("スキップして展開", QMessageBox.ActionRole)
-            box.addButton("中止", QMessageBox.RejectRole)
-            box.setDefaultButton(skip_btn)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked is replace_btn:
-                on_conflict = file_ops.ZIP_CONFLICT_OVERWRITE
-            elif clicked is skip_btn:
-                on_conflict = file_ops.ZIP_CONFLICT_SKIP
-            else:
-                self.set_status("展開を中止しました")
-                return
-        self._run_archive(
-            "extract",
-            [],
-            dest_dir,
-            archive=archive,
-            allow_oversize=allow_oversize,
-            on_conflict=on_conflict,
-        )
+
+        self._run_check_async("ZIP を確認中...", _check, _checked)
 
     def _run_archive(
         self,
@@ -2693,29 +2813,43 @@ class PaneWidget(QWidget):
             self.set_status("別の ZIP 処理が実行中です。完了までお待ちください。")
             return
 
-        label = OPERATION_LABELS[kind]
-
         if kind == "move":
-            # NTFS の付随データがある項目は、移動先によっては保持できない。
-            # コピーは試みるが、元が消える操作なので先に確認する
-            ads_items = file_ops.find_items_with_named_streams(paths)
-            if ads_items:
-                listing = self._describe_paths(ads_items)
-                reply = QMessageBox.question(
-                    self,
-                    "付随データのある項目があります",
-                    f"選択した項目のうち {len(ads_items)} 件に、ファイル本体以外の"
-                    "付随データが付いています。\n"
-                    "付随データも一緒にコピーしますが、移動先のドライブによっては"
-                    "保持できない場合があります。\n"
-                    f"このまま移動しますか？\n\n{listing}",
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                if reply != QMessageBox.Yes:
-                    self.set_status("移動をキャンセルしました")
+            # NTFS の付随データの再帰走査は、項目数が多いと重いため
+            # ワーカースレッドで行う (UI を固めない)。確認ダイアログは
+            # 結果を受けてから出す
+            def _checked(ok, value):
+                if not ok:
+                    self._warn(f"付随データを確認できませんでした:\n{value}")
                     return
+                ads_items = value
+                if ads_items:
+                    listing = self._describe_paths(ads_items)
+                    reply = QMessageBox.question(
+                        self,
+                        "付随データのある項目があります",
+                        f"選択した項目のうち {len(ads_items)} 件に、ファイル本体以外の"
+                        "付随データが付いています。\n"
+                        "付随データも一緒にコピーしますが、移動先のドライブによっては"
+                        "保持できない場合があります。\n"
+                        f"このまま移動しますか？\n\n{listing}",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    if reply != QMessageBox.Yes:
+                        self.set_status("移動をキャンセルしました")
+                        return
+                self._start_operation(kind, paths, dest_dir, clear_clipboard)
 
+            self._run_check_async(
+                "付随データを確認中...",
+                lambda: file_ops.find_items_with_named_streams(paths),
+                _checked,
+            )
+            return
+        self._start_operation(kind, paths, dest_dir, clear_clipboard)
+
+    def _start_operation(self, kind: str, paths: list, dest_dir: str = "", clear_clipboard: bool = False):
+        label = OPERATION_LABELS[kind]
         on_conflict = file_ops.CONFLICT_RENAME
         if kind in ("copy", "move") and dest_dir:
             on_conflict = self._ask_conflict_policy(paths, dest_dir)
@@ -2794,7 +2928,11 @@ class PaneWidget(QWidget):
     # ==================================================================
     def has_running_worker(self) -> bool:
         """ファイル操作 / ZIP 処理のワーカーが実行中かどうか。"""
-        return self._worker is not None or self._archive_worker is not None
+        return (
+            self._worker is not None
+            or self._archive_worker is not None
+            or self._check_worker is not None
+        )
 
     def cancel_workers_and_wait(self, timeout_seconds: float = 5.0):
         """実行中ワーカーをキャンセルして終了を待つ (アプリ終了時用)。
@@ -2809,6 +2947,8 @@ class PaneWidget(QWidget):
         self._worker = self._progress = None
         archive_worker, archive_progress = self._archive_worker, self._archive_progress
         self._archive_worker = self._archive_progress = None
+        check_worker, check_progress = self._check_worker, self._check_progress
+        self._check_worker = self._check_progress = None
         folder_search = self._folder_search_worker
         self._folder_search_worker = None
         if self._size_worker is not None:
@@ -2831,7 +2971,11 @@ class PaneWidget(QWidget):
                     pass
             folder_search.cancel()
             _wait(folder_search)
-        for w, p in ((worker, progress), (archive_worker, archive_progress)):
+        for w, p in (
+            (worker, progress),
+            (archive_worker, archive_progress),
+            (check_worker, check_progress),
+        ):
             if p is not None:
                 p.hide()
                 p.deleteLater()

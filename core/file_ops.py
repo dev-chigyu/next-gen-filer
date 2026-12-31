@@ -89,8 +89,9 @@ def _name_of(path: str) -> str:
 
 def _is_inside(path: str, parent: str) -> bool:
     """path が parent と同じ、または parent の内側にあるか"""
-    parent_abs = os.path.normcase(os.path.abspath(parent))
-    path_abs = os.path.normcase(os.path.abspath(path))
+    # リンク経由で内側へ入る場合も検出できるよう実パスで比べる
+    parent_abs = os.path.normcase(os.path.realpath(parent))
+    path_abs = os.path.normcase(os.path.realpath(path))
     try:
         return os.path.commonpath([parent_abs, path_abs]) == parent_abs
     except ValueError:  # ドライブが異なる
@@ -169,9 +170,21 @@ def format_size(size: int) -> str:
 # 新規作成
 # ----------------------------------------------------------------------
 _INVALID_NAME_CHARS = set('\\/:*?"<>|')
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {
-    f"LPT{i}" for i in range(1, 10)
-}
+_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{i}" for i in range(0, 10)}
+    | {f"LPT{i}" for i in range(0, 10)}
+)
+# Windows は COM¹ のような上付き数字も COM1 として扱う
+_SUPERSCRIPT_DIGITS = str.maketrans("¹²³", "123")
+
+
+def is_reserved_windows_name(name: str) -> bool:
+    """Windows の予約名か。"CON .txt" のように拡張子の前に空白や
+    ドットがあっても Windows では予約デバイスとして扱われるため、
+    拡張子前の末尾空白・ドットを取り除いて判定する。"""
+    stem = name.split(".")[0].rstrip(" .").upper().translate(_SUPERSCRIPT_DIGITS)
+    return stem in _RESERVED_NAMES
 
 
 def validate_item_name(name: str) -> str:
@@ -187,7 +200,7 @@ def validate_item_name(name: str) -> str:
         raise ValueError('名前に \\ / : * ? " < > | は使えません')
     if cleaned.endswith("."):
         raise ValueError("名前の末尾にドットは使えません")
-    if cleaned.split(".")[0].upper() in _RESERVED_NAMES:
+    if is_reserved_windows_name(cleaned):
         raise ValueError(f"その名前は予約されているため使えません: {cleaned}")
     return cleaned
 
@@ -331,25 +344,32 @@ def _check_cancelled(is_cancelled: Optional[CancelCallback]) -> None:
         raise OperationCancelled("キャンセルされました")
 
 
-def _make_writable(path: str) -> None:
+def _make_writable(path: str):
     """既存の権限を保ったまま、書き込みビットだけを足す。
 
     os.chmod(path, S_IWRITE | S_IREAD) のようにモードを丸ごと置き換えると、
     Linux ではディレクトリの実行権限まで外れてしまい、中身を消せなくなる。
     ディレクトリの場合は中身を消すのに必要な実行ビットも足す (外しはしない)。
+    リンク自体は chmod しない (リンク先の権限を書き換えてしまうため)。
+    変更した場合は元のモードを返し、呼び出し側が戻せるようにする。
     """
+    if is_link_like(path):
+        return None
     try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
+        st = os.lstat(path)
     except OSError:
-        return
+        return None
+    mode = stat.S_IMODE(st.st_mode)
     new_mode = mode | stat.S_IWUSR
-    if os.path.isdir(path) and not os.path.islink(path):
+    if stat.S_ISDIR(st.st_mode):
         new_mode |= stat.S_IXUSR
     if new_mode != mode:
         try:
             os.chmod(path, new_mode)
+            return mode
         except OSError:
-            pass
+            return None
+    return None
 
 
 def _on_rmtree_error(func, path, _exc_info) -> None:
@@ -360,8 +380,9 @@ def _on_rmtree_error(func, path, _exc_info) -> None:
     """
     _make_writable(path)
     parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        _make_writable(parent)
+    if parent and _make_writable(parent) is not None:
+        # 削除対象でない親の権限変更は元に戻せないため、ログに残す
+        logger.warning("削除のため親フォルダを書き込み可能にしました: %s", parent)
     func(path)
 
 
@@ -380,9 +401,17 @@ def _remove_file(path: str) -> None:
     except PermissionError:
         _make_writable(path)
         parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            _make_writable(parent)
-        os.remove(path)
+        orig_mode = _make_writable(parent) if parent else None
+        try:
+            os.remove(path)
+        finally:
+            if orig_mode is not None:
+                try:
+                    os.chmod(parent, orig_mode)  # 親の権限は元に戻す
+                except OSError:
+                    logger.warning(
+                        "親フォルダの権限を元に戻せませんでした: %s", parent
+                    )
 
 
 def _remove_quietly(path: str) -> None:
@@ -509,6 +538,36 @@ def find_items_with_named_streams(paths) -> list:
                 )
                 found.append(candidate)
     return found
+
+
+def _read_zone_identifier(path: str):
+    """ファイルの Zone.Identifier (Mark of the Web) の内容を返す。
+
+    Windows 以外・付いていない場合は None。インターネットから
+    ダウンロードした ZIP に付いている印で、展開後のファイルへ
+    引き継がないと SmartScreen 等の確認が素通りになってしまう。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        with open(path + ":Zone.Identifier:$DATA", "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _apply_zone_identifier(path: str, data) -> None:
+    """Zone.Identifier を path へ引き継ぐ。失敗しても処理は止めずログに残す。"""
+    if not data or os.name != "nt":
+        return
+    try:
+        with open(path + ":Zone.Identifier:$DATA", "wb") as f:
+            f.write(data)
+    except OSError as exc:
+        logger.warning(
+            "Zone.Identifier (Mark of the Web) を引き継げませんでした: %s (%s)",
+            path, exc,
+        )
 
 
 def _staging_path(dest_dir: str) -> str:
@@ -657,6 +716,44 @@ def _copy_link(src: str, dest: str) -> None:
         pass
 
 
+def _replace_with_link(src: str, dest: str) -> None:
+    """リンク src を dest の位置へ複製する。既存の dest がある場合は
+    先に退避し、リンク作成に失敗したら退避を戻す。
+
+    一般権限の Windows ではシンボリックリンク作成が失敗しやすいため、
+    宛先を先に消してから作成すると既存データが消えたままになる。
+    """
+    if not os.path.lexists(dest):
+        _copy_link(src, dest)
+        return
+    backup = _staging_path(os.path.dirname(os.path.abspath(dest)))
+    os.rename(dest, backup)
+    try:
+        _copy_link(src, dest)
+    except BaseException as exc:
+        try:
+            _remove_any(dest)  # 作りかけがあれば片付ける
+            os.rename(backup, dest)
+        except OSError as restore_exc:
+            logger.error(
+                "リンク作成に失敗し、元の項目を戻せませんでした: %s -> %s (%s)",
+                backup, dest, restore_exc,
+            )
+            raise OSError(
+                "リンクの作成に失敗し、元の項目を元の場所に戻せませんでした。"
+                f"元の項目は次の場所に残っています: {backup}"
+            ) from exc
+        raise
+    try:
+        _remove_any(backup)
+    except OSError as exc:
+        logger.warning("旧項目の退避を削除できませんでした: %s (%s)", backup, exc)
+        raise OSError(
+            "リンクの作成は完了しましたが、古い項目を削除できませんでした。"
+            f"次の場所に残っています: {backup}"
+        ) from exc
+
+
 def _copy_tree_chunked(
     src: str,
     dest: str,
@@ -676,6 +773,9 @@ def _copy_tree_chunked(
             rel = os.path.relpath(dirpath, src)
             target_dir = dest if rel == "." else os.path.join(dest, rel)
             os.makedirs(target_dir, exist_ok=True)
+            # フォルダ自体の付随データ (ADS) もコピーする。確認ダイアログで
+            # 「一緒にコピーします」と案内しているため、黙って落とさない
+            _copy_named_streams(dirpath, target_dir)
             for d in list(dirs):
                 full = os.path.join(dirpath, d)
                 if is_link_like(full):  # フォルダへのリンクはリンクとして複製する
@@ -688,16 +788,20 @@ def _copy_tree_chunked(
                             continue
                         if os.path.isdir(link_dest) and not is_link_like(link_dest):
                             continue  # 実フォルダが既にあるならそちらを残す
-                        _remove_any(link_dest)
-                    _copy_link(full, link_dest)
+                        # 宛先を先に消さず、退避してから差し替える
+                        _replace_with_link(full, link_dest)
+                    else:
+                        _copy_link(full, link_dest)
             for name in files:
                 _check_cancelled(is_cancelled)
                 full = os.path.join(dirpath, name)
                 target = os.path.join(target_dir, name)
                 if is_link_like(full):
                     if merge and os.path.lexists(target):
-                        _remove_any(target)
-                    _copy_link(full, target)
+                        # 宛先を先に消さず、退避してから差し替える
+                        _replace_with_link(full, target)
+                    else:
+                        _copy_link(full, target)
                     continue
                 size = os.path.getsize(full)
                 _copy_file_chunked(full, target, progress, is_cancelled, done, total)
@@ -820,13 +924,35 @@ def move_item(
 
     dest, merging = _resolve_dest(src, dest_dir, on_conflict)
     try:
-        same_device = os.stat(src).st_dev == os.stat(dest_dir).st_dev
+        # リンク自体のデバイスで判定する (リンク先のデバイスで判定すると
+        # 同一ドライブ間のリンク移動で誤判定して rename が落ちる)
+        same_device = os.lstat(src).st_dev == os.stat(dest_dir).st_dev
     except OSError:
         same_device = False
     if merging:
-        # フォルダ統合は既存の dest の中へ直接コピーしてから元を消す
-        _copy_tree_chunked(src, dest, progress, is_cancelled, merge=True)
-        _rmtree(src)
+        # フォルダ統合は既存の dest の中へ直接コピーしてから元を消す。
+        # コピーが完全に成功するまで移動元は消さない。途中失敗時は
+        # 宛先が一部統合済みであることを明示する (完全ロールバックはしない)
+        try:
+            _copy_tree_chunked(src, dest, progress, is_cancelled, merge=True)
+        except OperationCancelled:
+            logger.warning(
+                "フォルダ統合移動がキャンセルされました。移動元は残っていますが、"
+                "宛先は一部統合済みの可能性があります: %s -> %s", src, dest,
+            )
+            raise
+        except BaseException as exc:
+            raise OSError(
+                "フォルダ統合移動が途中で失敗しました。移動元は残っていますが、"
+                f"宛先は一部統合済みの可能性があります: {src} -> {dest} ({exc})"
+            ) from exc
+        try:
+            _rmtree(src)
+        except OSError as exc:
+            raise OSError(
+                "フォルダ統合のコピーは完了しましたが、移動元を削除できませんでした。"
+                f"移動元と宛先の両方にデータが残っています: {src} / {dest} ({exc})"
+            ) from exc
         return dest
     if same_device:
         # 名前の付け替えだけ。置換対象がある場合は退避してから差し替えるので、
@@ -960,6 +1086,8 @@ def create_zip(
         archive_name = archive_name.strip()
         if not archive_name.lower().endswith(".zip"):
             archive_name += ".zip"
+        # 予約名 (CON.zip / "CON .zip" 等)・禁止文字・末尾ドットも受け付けない
+        validate_item_name(archive_name)
     dest = unique_path(os.path.join(dest_dir, archive_name))
 
     entries = []  # (実パス, ZIP 内の名前)
@@ -992,6 +1120,17 @@ def create_zip(
                 total += os.path.getsize(p)
             except OSError:
                 pass
+
+    # 重複した ZIP 内名前 (大文字小文字違い含む) は、展開時に静かに
+    # 上書きされてしまうため、圧縮前に弾く
+    seen_arcnames = set()
+    for _full, arcname in entries:
+        key = arcname.replace("\\", "/").casefold()
+        if key in seen_arcnames:
+            raise ValueError(
+                f"ZIP 内で名前が重複するため圧縮できません: {arcname}"
+            )
+        seen_arcnames.add(key)
 
     done = 0
     # 一時ファイルへ書いて完成してから本来の名前へ差し替える。
@@ -1120,8 +1259,9 @@ def evaluate_zip_entry(
         info = None
         for candidate in zf.infolist():
             if not candidate.is_dir() and "/".join(_zip_entry_parts(candidate.filename)) == wanted:
+                # 重複エントリは最後のものを採用する (一覧表示・展開と統一。
+                # 表示と実際に開くファイルが食い違う spoofing を防ぐ)
                 info = candidate
-                break
     if info is None:
         raise FileNotFoundError(f"ZIP 内に見つかりません: {inner_path}")
     reasons = []
@@ -1215,15 +1355,22 @@ def find_zip_extract_conflicts(archive: str, dest_dir: str) -> list:
     _require_exists(archive)
     dest_abs = os.path.abspath(dest_dir)
     conflicts = []
-    seen = set()
+    seen = {}  # casefold した相対パス -> 最初に見た表記
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
             parts = _zip_entry_parts(info.filename)
             if not parts:
                 continue
             rel = "/".join(parts)
-            if rel in seen:
+            # 大文字小文字だけ違う項目同士も、Windows では同じ場所を
+            # 指すため衝突として扱う (重複エントリの二重報告も防ぐ)
+            if rel.casefold() in seen:
+                # 完全な重複エントリは最後のものを採用するので衝突ではない。
+                # 大文字小文字だけ違う場合は衝突として知らせる
+                if seen[rel.casefold()] != rel and rel not in conflicts:
+                    conflicts.append(rel)
                 continue
+            seen[rel.casefold()] = rel
             target = os.path.join(dest_abs, *parts)
             conflict = False
             # 途中のフォルダの位置にファイル等があると、その下は展開できない
@@ -1242,9 +1389,40 @@ def find_zip_extract_conflicts(archive: str, dest_dir: str) -> list:
                 ):
                     conflict = True
             if conflict:
-                seen.add(rel)
                 conflicts.append(rel)
     return conflicts
+
+
+def _ensure_extract_parent(parent_dir: str, dest_abs: str, on_conflict: str) -> bool:
+    """展開先の親フォルダを用意する。用意できなければ False。
+
+    明示的なフォルダ項目が無い ZIP (d/file.txt だけ) で、展開先に
+    同名ファイル d がある場合でも、上書き確認済みなら退避方式で
+    フォルダに差し替える。途中のリンクも同じ扱いにし、リンク先へ
+    書き込まない。スキップ指定のときは既存項目を壊さず False。
+    """
+    rel = os.path.relpath(parent_dir, dest_abs)
+    if rel == ".":
+        return True
+    current = dest_abs
+    for part in rel.split(os.sep):
+        current = os.path.join(current, part)
+        if os.path.lexists(current) and (
+            not os.path.isdir(current) or is_link_like(current)
+        ):
+            if on_conflict == ZIP_CONFLICT_SKIP:
+                return False
+            empty_dir = tempfile.mkdtemp(prefix=".ngf-stage-dir-", dir=dest_abs)
+            try:
+                _swap_into_place(empty_dir, current)
+            except BaseException:
+                try:
+                    _remove_any(empty_dir)
+                except OSError:
+                    pass
+                raise
+    os.makedirs(parent_dir, exist_ok=True)
+    return True
 
 
 def extract_zip(
@@ -1282,9 +1460,30 @@ def extract_zip(
     dest_abs = os.path.abspath(dest_dir)
     dest_real = os.path.normcase(os.path.realpath(dest_abs))
 
+    zone_identifier = _read_zone_identifier(archive)
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
         total = _check_zip_extract_limits(infos, dest_abs, allow_oversize)
+        # 重複エントリは最後のものを採用する (一覧表示・単一項目展開と統一)。
+        # 大文字小文字だけ違う項目は Windows で同じ場所を指すため、
+        # 後から来た方を展開せずログに残す (静かな上書きを防ぐ)
+        deduped: dict = {}
+        case_seen: dict = {}
+        for info in infos:
+            parts = _zip_entry_parts(info.filename)
+            if not parts:
+                deduped[id(info)] = info  # 不正名は後段で弾く
+                continue
+            rel = "/".join(parts)
+            if rel.casefold() in case_seen and case_seen[rel.casefold()] != rel:
+                logger.warning(
+                    "大文字小文字だけ違う ZIP 内項目を展開しませんでした: %s",
+                    info.filename,
+                )
+                continue
+            case_seen[rel.casefold()] = rel
+            deduped[rel] = info
+        infos = list(deduped.values())
         done = 0
         written_total = 0
         staging = tempfile.mkdtemp(prefix=".ngf-extract-", dir=dest_abs)
@@ -1345,6 +1544,9 @@ def extract_zip(
                 if not _realpath_inside(parent_dir, dest_real):
                     blocked_dirs.append(dir_path)
                     continue
+                if not _ensure_extract_parent(parent_dir, dest_abs, on_conflict):
+                    blocked_dirs.append(dir_path)
+                    continue
                 if os.path.lexists(dir_path) and (
                     not os.path.isdir(dir_path) or is_link_like(dir_path)
                 ):
@@ -1378,10 +1580,11 @@ def extract_zip(
                 if not _realpath_inside(parent_dir, dest_real):
                     continue
                 try:
-                    os.makedirs(parent_dir, exist_ok=True)
+                    if not _ensure_extract_parent(parent_dir, dest_abs, on_conflict):
+                        continue  # 途中に同名ファイルがある等。既存を壊さず飛ばす
                 except OSError:
                     if on_conflict == ZIP_CONFLICT_SKIP:
-                        continue  # 途中に同名ファイルがある等。既存を壊さず飛ばす
+                        continue
                     raise
                 # 移し替え直前に親フォルダの実パスを再確認する (リンク対策)
                 if not _realpath_inside(parent_dir, dest_real):
@@ -1389,11 +1592,20 @@ def extract_zip(
                 # 退避→差し替え方式なので、種類が違う既存項目 (フォルダ等) も
                 # 失敗時に元へ戻せる
                 _swap_into_place(staged_path, target)
+                # 元 ZIP の Mark of the Web を展開後のファイルへ引き継ぐ
+                _apply_zone_identifier(target, zone_identifier)
                 _note_extracted(target)
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
-    if progress is not None and total == 0:
-        progress(0, 0)
+            try:
+                _rmtree(staging)
+            except OSError as exc:
+                # 残骸が残ったことを黙って放置せずログに残す
+                logger.warning(
+                    "ZIP 展開の一時フォルダを削除できませんでした: %s (%s)",
+                    staging, exc,
+                )
+    if progress is not None:
+        progress(total, total)
     # 実際に展開したトップレベル項目だけを返す (全件スキップなら空リスト)
     return extracted_tops
 
@@ -1429,7 +1641,7 @@ def _zip_entry_parts(filename: str) -> list:
             return []  # 末尾ドット / 空白は Windows で別名に化ける
         if any(c in _INVALID_NAME_CHARS or ord(c) < 32 for c in part):
             return []  # ":" (付随データ・ドライブ文字) や * ? " < > | 等
-        if part.split(".")[0].upper() in _RESERVED_NAMES:
+        if is_reserved_windows_name(part):
             return []
     return parts
 
@@ -1458,14 +1670,14 @@ def list_zip_entries(archive: str, inner_dir: str = "") -> list:
             name = rest[0]
             if len(rest) > 1 or info.is_dir():
                 # フォルダ (明示的なフォルダ項目、またはファイルパスから補う暗黙のフォルダ)
-                if name not in found:
+                if name.casefold() not in found:
                     modified = None
                     if len(rest) == 1 and info.is_dir():
                         try:
                             modified = datetime.datetime(*info.date_time)
                         except ValueError:
                             modified = None
-                    found[name] = ArchiveEntry(
+                    found[name.casefold()] = ArchiveEntry(
                         name=name,
                         inner_path="/".join(prefix + [name]),
                         is_dir=True,
@@ -1477,7 +1689,8 @@ def list_zip_entries(archive: str, inner_dir: str = "") -> list:
                     modified = datetime.datetime(*info.date_time)
                 except ValueError:
                     modified = None
-                found[name] = ArchiveEntry(
+                # 大文字小文字だけ違う重複は最後のものを表示する (展開と統一)
+                found[name.casefold()] = ArchiveEntry(
                     name=name,
                     inner_path="/".join(parts),
                     is_dir=False,
@@ -1525,8 +1738,7 @@ def extract_zip_entry(
         info = None
         for candidate in zf.infolist():
             if not candidate.is_dir() and "/".join(_zip_entry_parts(candidate.filename)) == wanted:
-                info = candidate
-                break
+                info = candidate  # 重複エントリは最後のもの (一覧・展開と統一)
         if info is None:
             raise FileNotFoundError(f"ZIP 内に見つかりません: {inner_path}")
         if not allow_oversize and info.file_size > MAX_ZIP_FILE_SIZE:
@@ -1561,6 +1773,7 @@ def extract_zip_entry(
         except BaseException:
             _remove_quietly(tmp_path)  # 失敗した一時ファイルを残さない
             raise
+    _apply_zone_identifier(target, _read_zone_identifier(archive))
     return target
 
 

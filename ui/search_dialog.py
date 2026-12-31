@@ -36,7 +36,10 @@ class SearchWorker(QThread):
                         try:
                             stat = os.stat(full_path)
                             size_str = f"{stat.st_size / 1024:.1f} KB"
-                            date_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+                            try:
+                                date_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+                            except (OSError, OverflowError, ValueError):
+                                date_str = ""  # 極端なタイムスタンプで落とさない
                             batch.append((full_path, size_str, date_str))
                             if len(batch) >= self.BATCH_SIZE:
                                 self.found_file.emit(batch)

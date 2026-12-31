@@ -22,16 +22,21 @@ rem Decide whether setup is needed by comparing the requirements hash.
 rem python\.setup_done stores the SHA-256 of the requirements file used
 rem for the last successful setup, so dependency updates are applied
 rem automatically on the next launch.
-set "REQFILE=requirements.txt"
-set "REQARGS=-r requirements.txt"
-if not exist "requirements-locked.txt" goto :dist_hash
+rem Fail closed: without the hash-locked requirements we must not
+rem silently fall back to unverified installs.
+if exist "requirements-locked.txt" goto :dist_locked_ok
+echo [ERROR] requirements-locked.txt was not found.
+echo Please extract the whole ZIP again. Setup was aborted for safety.
+pause
+exit /b 1
+:dist_locked_ok
 set "REQFILE=requirements-locked.txt"
 set "REQARGS=--require-hashes -r requirements-locked.txt"
 
-:dist_hash
 call :compute_reqhash
 set "SAVEDHASH="
 if exist "python\.setup_done" set /p SAVEDHASH=<"python\.setup_done"
+call :sanitize_savedhash
 if not defined REQHASH goto :dist_setup
 if "%SAVEDHASH%"=="%REQHASH%" goto :dist_run
 
@@ -76,6 +81,14 @@ if not exist "python\pythonw.exe" (
     pause
     exit /b 1
 )
+rem Catch syntax / startup errors visibly instead of pythonw vanishing.
+"python\python.exe" -m py_compile "main.py" >nul 2>"startup_error.log"
+if not errorlevel 1 goto :dist_launch
+echo [ERROR] NextGenFiler could not start. Details:
+type "startup_error.log"
+pause
+exit /b 1
+:dist_launch
 start "" "python\pythonw.exe" "main.py"
 exit /b 0
 
@@ -87,17 +100,33 @@ echo  System Python and a .venv will be used instead.
 echo ========================================================
 echo.
 
+rem Source mode uses the hash-locked requirements built for CPython 3.12,
+rem so Python 3.12 is required here (the distribution ZIP bundles its own
+rem Python and does not need a system Python at all).
 set "PYEXE="
+py -3.12 --version >nul 2>&1
+if not errorlevel 1 set "PYEXE=py -3.12"
+if defined PYEXE goto :dev_check_python
 where py >nul 2>&1
 if not errorlevel 1 set "PYEXE=py -3"
-if defined PYEXE goto :dev_venv_setup
+if defined PYEXE goto :dev_check_python
 where python >nul 2>&1
 if not errorlevel 1 set "PYEXE=python"
-if defined PYEXE goto :dev_venv_setup
+if defined PYEXE goto :dev_check_python
 
-echo [ERROR] Python was not found on this PC.
-echo Please install Python 3.12 or later from https://www.python.org/
+echo [ERROR] Python 3.12 was not found on this PC.
+echo Source mode requires Python 3.12. Please install it from https://www.python.org/
 echo (check "Add python.exe to PATH" during installation), then try again.
+echo Or use the distribution ZIP, which bundles Python and needs no install.
+pause
+exit /b 1
+
+:dev_check_python
+%PYEXE% -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)" >nul 2>&1
+if not errorlevel 1 goto :dev_venv_setup
+echo [ERROR] Source mode requires Python 3.12, but a different version was found.
+echo Please install Python 3.12 from https://www.python.org/ and try again.
+echo Or use the distribution ZIP, which bundles Python and needs no install.
 pause
 exit /b 1
 
@@ -107,9 +136,14 @@ rem .venv\.setup_done stores the SHA-256 of the requirements file used
 rem for the last successful install. A .venv whose install failed (or
 rem whose requirements changed) is detected and repaired on next launch
 rem instead of silently starting with broken libraries.
-set "REQFILE=requirements.txt"
-set "REQARGS=-r requirements.txt"
-if not exist "requirements-locked.txt" goto :dev_venv
+rem Fail closed: without the hash-locked requirements we must not
+rem silently fall back to unverified installs.
+if exist "requirements-locked.txt" goto :dev_locked_ok
+echo [ERROR] requirements-locked.txt was not found.
+echo Please restore it from the repository. Setup was aborted for safety.
+pause
+exit /b 1
+:dev_locked_ok
 set "REQFILE=requirements-locked.txt"
 set "REQARGS=--require-hashes -r requirements-locked.txt"
 
@@ -128,6 +162,7 @@ exit /b 1
 call :compute_reqhash
 set "SAVEDHASH="
 if exist ".venv\.setup_done" set /p SAVEDHASH=<".venv\.setup_done"
+call :sanitize_savedhash
 if not defined REQHASH goto :dev_install
 if "%SAVEDHASH%"=="%REQHASH%" goto :dev_run
 echo Libraries need to be installed or updated. Setting up...
@@ -176,6 +211,15 @@ if not exist ".venv\Scripts\pythonw.exe" (
     pause
     exit /b 1
 )
+rem Catch syntax / startup errors visibly instead of pythonw vanishing.
+".venv\Scripts\python.exe" -m py_compile "main.py" >nul 2>"startup_error.log"
+if not errorlevel 1 goto :dev_launch
+echo [ERROR] NextGenFiler could not start. Details:
+type "startup_error.log"
+echo If this keeps happening, delete the .venv folder and run this file again.
+pause
+exit /b 1
+:dev_launch
 start "" ".venv\Scripts\pythonw.exe" "main.py"
 exit /b 0
 
@@ -189,4 +233,15 @@ for /f "skip=1 delims=" %%H in ('certutil -hashfile "%REQFILE%" SHA256 2^>nul') 
 if defined REQHASH set "REQHASH=%REQHASH: =%"
 if defined REQHASH if "%REQHASH:~63,1%"=="" set "REQHASH="
 if defined REQHASH if not "%REQHASH:~64,1%"=="" set "REQHASH="
+goto :eof
+
+:sanitize_savedhash
+rem A corrupted .setup_done must not break the comparison syntax or
+rem inject batch commands. Keep only a 64-character hash; anything
+rem else is treated as "setup needed".
+if not defined SAVEDHASH goto :eof
+set "SAVEDHASH=%SAVEDHASH: =%"
+set "SAVEDHASH=%SAVEDHASH:"=%"
+if "%SAVEDHASH:~63,1%"=="" set "SAVEDHASH="
+if defined SAVEDHASH if not "%SAVEDHASH:~64,1%"=="" set "SAVEDHASH="
 goto :eof

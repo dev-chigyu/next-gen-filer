@@ -44,8 +44,16 @@ class HashWorker(QThread):
         self._cancelled = True
 
     def run(self):
+        last_percent = -1
+
         def progress(done_bytes: int, total_bytes: int):
-            self.progressed.emit(int(done_bytes / total_bytes * 100) if total_bytes else 100)
+            # パーセントが変わったときだけ通知する (高速なディスクで
+            # シグナルが数万件キューに溜まるのを防ぐ)
+            nonlocal last_percent
+            percent = int(done_bytes / total_bytes * 100) if total_bytes else 100
+            if percent != last_percent:
+                last_percent = percent
+                self.progressed.emit(percent)
 
         try:
             digest = file_ops.compute_file_hash(

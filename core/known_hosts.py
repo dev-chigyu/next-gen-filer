@@ -98,13 +98,45 @@ class KnownHosts:
         return STATUS_CHANGED
 
     # ---- 更新 --------------------------------------------------------
-    def add(self, host: str, port: int, key_type: str, key_blob: bytes) -> None:
-        """鍵を信頼済みとして保存する。同じホスト・同じ種類の古い鍵は置き換える。"""
-        if not key_type or any(c.isspace() for c in key_type):
+    @staticmethod
+    def _validate(host: str, port: int, key_type: str) -> str:
+        """保存前に検証し、ホスト表記を返す。
+
+        host に空白・改行が混ざると known_hosts へ行を注入して
+        記録を壊せるため、ここで必ず弾く。
+        """
+        if not host or not host.strip():
+            raise ValueError("ホスト名が空です")
+        if any(c.isspace() or ord(c) < 32 for c in host.strip()):
+            raise ValueError("ホスト名に空白や制御文字は使えません")
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("ポート番号が不正です")
+        if not key_type or any(c.isspace() or ord(c) < 32 for c in key_type):
             raise ValueError("鍵の種類が不正です")
         label = host_label(host, port)
+        if any(c.isspace() for c in label):
+            raise ValueError("ホスト名が不正です")
+        return label
+
+    def add(self, host: str, port: int, key_type: str, key_blob: bytes) -> None:
+        """鍵を信頼済みとして保存する。同じホスト・同じ種類の古い鍵は置き換える。"""
+        label = self._validate(host, port, key_type)
         with self._lock:
             entries = [e for e in self._load() if not (e[0] == label and e[1] == key_type)]
+            entries.append((label, key_type, key_blob))
+            self._save(entries)
+
+    def replace(self, host: str, port: int, key_type: str, key_blob: bytes) -> None:
+        """このホストの鍵を新しいものへ原子的に置き換える。
+
+        古い鍵を先に消してから保存すると、保存に失敗したときに
+        既知鍵が消えて次回の警告が弱くなってしまう (MITM ダウングレード)。
+        ここでは全種類の古い鍵の削除と新しい鍵の追加を1回の保存で行うため、
+        保存に失敗しても元の記録がそのまま残る。
+        """
+        label = self._validate(host, port, key_type)
+        with self._lock:
+            entries = [e for e in self._load() if e[0] != label]
             entries.append((label, key_type, key_blob))
             self._save(entries)
 

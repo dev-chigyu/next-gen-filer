@@ -71,6 +71,9 @@ def wait_for_retained_workers(timeout_seconds: float = 5.0):
 class FolderSizeWorker(QThread):
     # QThread 標準の finished と名前が衝突しないよう size_calculated にする
     size_calculated = Signal(str, int)  # (folder_path, total_size_bytes)
+    # 途中で読めない項目があり合計が不完全な場合 (path, 理由)。
+    # 不完全な合計を正常値として返さないための通知
+    size_failed = Signal(str, str)
 
     def __init__(self, path: str):
         super().__init__()
@@ -82,6 +85,7 @@ class FolderSizeWorker(QThread):
 
     def run(self):
         total_size = 0
+        incomplete = None  # 読めなかった項目の理由 (あれば合計は不完全)
         try:
             for root, dirs, files in os.walk(self.path):
                 if self._cancelled:
@@ -95,13 +99,27 @@ class FolderSizeWorker(QThread):
                     and not (isjunction and isjunction(os.path.join(root, d)))
                 ]
                 for f in files:
+                    if self._cancelled:
+                        return
                     fp = os.path.join(root, f)
                     try:
                         if not os.path.islink(fp):
                             total_size += os.path.getsize(fp)
-                    except (PermissionError, FileNotFoundError):
+                    except OSError as exc:
+                        # 1件でも読めなければ合計は不完全。黙って
+                        # 正常値として返さず、失敗として知らせる
+                        if incomplete is None:
+                            incomplete = str(exc)
                         continue
-        except Exception:
-            pass
-        if not self._cancelled:
+        except OSError as exc:
+            incomplete = str(exc)
+        if self._cancelled:
+            return
+        if incomplete is not None:
+            logger.warning(
+                "フォルダサイズを完全に計算できませんでした: %s (%s)",
+                self.path, incomplete,
+            )
+            self.size_failed.emit(self.path, incomplete)
+        else:
             self.size_calculated.emit(self.path, total_size)

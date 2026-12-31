@@ -98,9 +98,6 @@ class RemoteEntry:
 # パス・名前のヘルパー
 # ----------------------------------------------------------------------
 _INVALID_LOCAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_RESERVED_WINDOWS_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {
-    f"LPT{i}" for i in range(1, 10)
-}
 
 
 def safe_local_name(name: str) -> str:
@@ -112,7 +109,8 @@ def safe_local_name(name: str) -> str:
     cleaned = _INVALID_LOCAL_CHARS.sub("_", name).rstrip(" .")
     if not cleaned:
         return "download"
-    if cleaned.split(".")[0].upper() in _RESERVED_WINDOWS_NAMES:
+    # "CON .txt" のような拡張子前空白の予約名バイパスも含めて判定する
+    if file_ops.is_reserved_windows_name(cleaned):
         cleaned = "_" + cleaned
     return cleaned
 
@@ -132,6 +130,7 @@ _PASSWORD_PROMPT_WORDS = ("password", "パスワード", "passphrase", "パス�
 _NON_PASSWORD_PROMPT_WORDS = (
     "verification", "one-time", "otp", "token", "code", "認証コード",
     "ワンタイム", "確認コード", "second factor", "2fa", "totp",
+    "pin", "challenge", "secret", "answer", "question",
 )
 
 
@@ -141,19 +140,30 @@ def keyboard_interactive_responses(prompts, password: Optional[str]) -> list:
     サーバーが送ってくる全プロンプトに無条件でパスワードを返すと、
     2要素認証コード等の別プロンプトにもパスワードを漏らしてしまう。
     パスワードらしいプロンプトにだけパスワードを返し、それ以外は空文字。
-    プロンプトが1つだけの場合は、NAS 等の単純なパスワード要求とみなす
-    (ただし認証コードらしい文言の場合は返さない)。
+    プロンプトが1つだけでも、PIN / Challenge / Secret のような未知の
+    文言には返さない (悪意あるサーバーが任意の単一プロンプトで
+    パスワードを吸い出すのを防ぐ)。NAS 等の単純な "Password:" 要求は
+    パスワードらしい文言として従来通り応答する。
+    エコーあり (入力が見える) プロンプトにもパスワードは返さない。
     prompts は paramiko 形式の [(プロンプト文, エコーするか), ...]。
     """
     prompts = list(prompts or [])
     responses = []
     for prompt in prompts:
-        text = str(prompt[0] if isinstance(prompt, (tuple, list)) else prompt).casefold()
-        if any(word in text for word in _NON_PASSWORD_PROMPT_WORDS):
+        if isinstance(prompt, (tuple, list)):
+            text = str(prompt[0]).casefold()
+            echo = bool(prompt[1]) if len(prompt) > 1 else False
+        else:
+            text = str(prompt).casefold()
+            echo = False
+        if echo:
+            responses.append("")
+        elif any(word in text for word in _NON_PASSWORD_PROMPT_WORDS):
             responses.append("")
         elif any(word in text for word in _PASSWORD_PROMPT_WORDS):
             responses.append(password or "")
-        elif len(prompts) == 1:
+        elif len(prompts) == 1 and not text.strip(" :："):
+            # 文言なしの単一プロンプトは単純なパスワード要求とみなす
             responses.append(password or "")
         else:
             responses.append("")
@@ -195,6 +205,14 @@ class SFTPManager:
 
     def forget_host(self, host: str, port: int) -> None:
         self.known_hosts.remove(host, port)
+
+    def replace_host_key(self, info: HostKeyInfo) -> None:
+        """鍵が変わったホストの記録を原子的に置き換える。
+
+        forget_host してから trust_host_key すると、保存失敗時に
+        既知鍵が消えて警告が弱くなるため、こちらを使うこと。
+        """
+        self.known_hosts.replace(info.host, info.port, info.key_type, info.key_blob)
 
     def stored_fingerprints(self, host: str, port: int) -> list:
         """保存済みの鍵 [(鍵の種類, フィンガープリント), ...]"""
@@ -425,15 +443,9 @@ class SFTPManager:
         is_dir = stat.S_ISDIR(mode)
         is_link = stat.S_ISLNK(mode)
 
-        if is_link:  # リンク先がフォルダなら、フォルダとして扱う
-            try:
-                target = sftp.stat(full_path)
-                target_mode = target.st_mode or 0
-                is_dir = stat.S_ISDIR(target_mode)
-                size = target.st_size or 0
-                mtime = target.st_mtime or mtime
-            except Exception:  # noqa: BLE001 - 壊れたリンク
-                pass
+        # リンク先の種別確認のために1件ずつ stat すると、リンクの多い
+        # フォルダで通信が雪だるま式に増える (N+1)。一覧ではリンクとして
+        # 表示し、リンク先の種別は確認しない (is_link で区別できる)
 
         return RemoteEntry(
             name=attr.filename,

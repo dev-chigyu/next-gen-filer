@@ -286,3 +286,6 @@ class BatchRenameDialog(QDialog):
             return  # エラー時はダイアログを閉じず、状況を確認できるようにする
         QMessageBox.information(
             self, "成功", f"{len(renamed)}件のファイルを正常に一括リネームしました！")
+        # 成功したら閉じる。古いファイル名のまま再実行して
+        # 別ファイルを誤ってリネームする事故を防ぐ
+        self.accept()

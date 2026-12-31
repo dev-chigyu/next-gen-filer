@@ -1588,6 +1588,219 @@ class V195RegressionTests(FileOpsTestCase):
                 file_ops.create_zip([os.path.join(self.src, "a.txt")], self.dst)
         self.assertEqual(os.listdir(self.dst), [])  # 一時ファイルも残らない
 
+class V196RegressionTests(FileOpsTestCase):
+    """v1.9.6: マージリンク / ZIP重複・予約名 / SFTP / known_hosts 等。"""
+
+    def test_reserved_name_bypasses(self):
+        for bad in ("CON .txt", "NUL .exe", "COM1 .bat", "CONIN$", "CONOUT$",
+                    "COM0", "LPT0.txt", "COM\u00b9.txt"):
+            self.assertTrue(file_ops.is_reserved_windows_name(bad), bad)
+            with self.assertRaises(ValueError, msg=bad):
+                file_ops.validate_item_name(bad)
+        self.assertFalse(file_ops.is_reserved_windows_name("console.txt"))
+        self.assertEqual(file_ops._zip_entry_parts("CON .txt"), [])
+        self.assertEqual(file_ops._zip_entry_parts("dir/NUL .exe"), [])
+
+    def test_safe_local_name_reserved_bypass(self):
+        from core.network_fs import safe_local_name
+
+        self.assertTrue(safe_local_name("CON .txt").startswith("_"))
+        self.assertTrue(safe_local_name("COM0").startswith("_"))
+
+    def test_known_hosts_rejects_injection_and_replace_atomic(self):
+        from core.known_hosts import KnownHosts, STATUS_CHANGED, STATUS_KNOWN
+
+        path = os.path.join(self.root, "known_hosts")
+        kh = KnownHosts(path)
+        kh.add("example.com", 22, "ssh-ed25519", b"oldkey")
+        for bad_host in ("evil.com\ninjected ssh-rsa AAAA", "a b.com", "", "x\ty"):
+            with self.assertRaises(ValueError, msg=repr(bad_host)):
+                kh.add(bad_host, 22, "ssh-ed25519", b"k")
+        # replace は古い鍵を消してから保存するのではなく原子的に置き換える
+        kh.replace("example.com", 22, "ssh-rsa", b"newkey")
+        self.assertEqual(kh.status("example.com", 22, "ssh-rsa", b"newkey"), STATUS_KNOWN)
+        self.assertEqual(
+            kh.status("example.com", 22, "ssh-ed25519", b"oldkey"), STATUS_CHANGED
+        )
+        # 保存に失敗しても元の記録が残る (MITM ダウングレード防止)
+        with mock.patch.object(KnownHosts, "_save", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                kh.replace("example.com", 22, "ssh-rsa", b"another")
+        self.assertEqual(kh.status("example.com", 22, "ssh-rsa", b"newkey"), STATUS_KNOWN)
+
+    def test_keyboard_interactive_unknown_single_prompt(self):
+        from core.network_fs import keyboard_interactive_responses
+
+        for prompt in ("Enter PIN: ", "Challenge: ", "Secret: ", "Answer: "):
+            self.assertEqual(
+                keyboard_interactive_responses([(prompt, False)], "secret"),
+                [""],
+                prompt,
+            )
+        # エコーありプロンプトにはパスワードを返さない
+        self.assertEqual(
+            keyboard_interactive_responses([("Password: ", True)], "secret"), [""]
+        )
+        # NAS 等の単純なパスワード要求は従来通り
+        self.assertEqual(
+            keyboard_interactive_responses([("Password: ", False)], "secret"),
+            ["secret"],
+        )
+
+    def test_zip_duplicate_entry_last_wins_everywhere(self):
+        archive = os.path.join(self.src, "dup.zip")
+        with file_ops.zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("a.txt", "first")
+            zf.writestr("a.txt", "second-content")
+        entries = file_ops.list_zip_entries(archive)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].size, len("second-content"))
+        assessment = file_ops.evaluate_zip_entry(archive, "a.txt")
+        self.assertEqual(assessment.total_size, len("second-content"))
+        out = file_ops.extract_zip_entry(archive, "a.txt", self.dst)
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "second-content")
+        dest2 = os.path.join(self.root, "dst2")
+        os.makedirs(dest2)
+        file_ops.extract_zip(archive, dest2)
+        with open(os.path.join(dest2, "a.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "second-content")
+
+    def test_zip_case_collision_detected_and_not_overwritten(self):
+        archive = os.path.join(self.src, "case.zip")
+        with file_ops.zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("a.txt", "lower")
+            zf.writestr("A.TXT", "upper")
+        conflicts = file_ops.find_zip_extract_conflicts(archive, self.dst)
+        self.assertIn("A.TXT", conflicts)
+        file_ops.extract_zip(archive, self.dst)
+        names = os.listdir(self.dst)
+        self.assertEqual(len(names), 1)  # 静かに上書きされない
+        with open(os.path.join(self.dst, names[0]), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "lower")
+
+    def test_extract_implicit_dir_over_existing_file(self):
+        # 明示的な d/ 項目が無く、展開先に同名ファイル d がある場合
+        archive = os.path.join(self.src, "implicit.zip")
+        with file_ops.zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("d/file.txt", "hello")
+        write(os.path.join(self.dst, "d"), "blocking file")
+        # スキップ指定では既存ファイルを壊さず、展開もしない
+        result = file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(result, [])
+        with open(os.path.join(self.dst, "d"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "blocking file")
+        # 上書き確認済みならフォルダに差し替えて展開できる
+        file_ops.extract_zip(
+            archive, self.dst, on_conflict=file_ops.ZIP_CONFLICT_OVERWRITE
+        )
+        with open(os.path.join(self.dst, "d", "file.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hello")
+
+    def test_extract_applies_zone_identifier(self):
+        archive = os.path.join(self.src, "motw.zip")
+        with file_ops.zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("a.txt", "data")
+        applied = []
+        with mock.patch.object(
+            file_ops, "_read_zone_identifier", return_value=b"[ZoneTransfer]"
+        ), mock.patch.object(
+            file_ops, "_apply_zone_identifier",
+            side_effect=lambda p, d: applied.append((p, d)),
+        ):
+            file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(len(applied), 1)
+        self.assertTrue(applied[0][0].endswith("a.txt"))
+        self.assertEqual(applied[0][1], b"[ZoneTransfer]")
+
+    def test_is_inside_through_symlink(self):
+        real = os.path.join(self.src, "real")
+        os.makedirs(os.path.join(real, "sub"))
+        link = os.path.join(self.src, "link")
+        try:
+            os.symlink(real, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        # リンク経由で自分自身の中へはコピーできない
+        self.assertTrue(file_ops._is_inside(os.path.join(link, "sub"), real))
+        with self.assertRaises(ValueError):
+            file_ops.copy_item(real, os.path.join(link, "sub"))
+
+    def test_merge_link_failure_restores_existing(self):
+        # マージでリンクを差し替えるとき、作成に失敗しても宛先が残る
+        src_dir = os.path.join(self.src, "tree")
+        dst_dir = os.path.join(self.dst, "tree")
+        os.makedirs(src_dir)
+        os.makedirs(dst_dir)
+        write(os.path.join(self.src, "target.txt"), "target")
+        try:
+            os.symlink(
+                os.path.join(self.src, "target.txt"),
+                os.path.join(src_dir, "item.txt"),
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        write(os.path.join(dst_dir, "item.txt"), "existing data")
+        with mock.patch.object(
+            file_ops, "_copy_link", side_effect=OSError("WinError 1314")
+        ):
+            with self.assertRaises(OSError):
+                file_ops.copy_item(
+                    src_dir, self.dst, on_conflict=file_ops.CONFLICT_MERGE
+                )
+        with open(os.path.join(dst_dir, "item.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "existing data")
+
+    def test_folder_ads_copied_in_tree(self):
+        src_dir = os.path.join(self.src, "tree")
+        os.makedirs(os.path.join(src_dir, "sub"))
+        write(os.path.join(src_dir, "sub", "a.txt"), "a")
+        calls = []
+        with mock.patch.object(
+            file_ops, "_copy_named_streams",
+            side_effect=lambda s, d: calls.append(s),
+        ):
+            file_ops.copy_item(src_dir, self.dst)
+        # ルートとサブフォルダ自体の ADS コピーが呼ばれる
+        self.assertIn(src_dir, calls)
+        self.assertIn(os.path.join(src_dir, "sub"), calls)
+
+    def test_create_zip_duplicate_and_reserved_name(self):
+        d1 = os.path.join(self.src, "one")
+        d2 = os.path.join(self.src, "two")
+        os.makedirs(d1)
+        os.makedirs(d2)
+        write(os.path.join(d1, "same.txt"), "1")
+        write(os.path.join(d2, "same.txt"), "2")
+        with self.assertRaises(ValueError):
+            file_ops.create_zip(
+                [os.path.join(d1, "same.txt"), os.path.join(d2, "same.txt")],
+                self.dst,
+            )
+        for bad in ("CON", "CON .zip", "a*b", "name|pipe"):
+            with self.assertRaises(ValueError, msg=bad):
+                file_ops.create_zip(
+                    [os.path.join(d1, "same.txt")], self.dst, archive_name=bad
+                )
+
+    def test_make_writable_does_not_chmod_link_target(self):
+        target = os.path.join(self.src, "target.txt")
+        write(target, "x")
+        os.chmod(target, 0o444)
+        link = os.path.join(self.src, "link.txt")
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            os.chmod(target, 0o644)
+            self.skipTest("シンボリックリンクを作れない環境")
+        try:
+            self.assertIsNone(file_ops._make_writable(link))
+            import stat as stat_mod
+
+            self.assertFalse(os.stat(target).st_mode & stat_mod.S_IWUSR)
+        finally:
+            os.chmod(target, 0o644)
+
 
 
 if __name__ == "__main__":

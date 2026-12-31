@@ -10,6 +10,8 @@ core/network_fs.SFTPManager の現在の仕様に合わせている:
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtCore import QThread, Signal
+
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
@@ -23,6 +25,38 @@ from core.network_fs import (
     SFTPManager,
     UnknownHostKeyError,
 )
+from core.size_worker import retain_worker
+
+
+class _SFTPWorker(QThread):
+    """接続・一覧取得を別スレッドで実行する (UI を固めないため)。
+
+    結果は done シグナルで (成功したか, 一覧 or 例外) として返す。
+    ホスト鍵確認やパスフレーズ入力が必要な例外は、そのまま UI 側へ
+    渡し、確認後に再試行する。
+    """
+
+    done = Signal(object)
+
+    def __init__(self, func, parent=None):
+        super().__init__(parent)
+        self._func = func
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    @property
+    def cancelled(self):
+        return self._cancelled
+
+    def run(self):
+        try:
+            result = self._func()
+        except Exception as exc:  # noqa: BLE001 - UI 側で表示・確認する
+            self.done.emit((False, exc))
+            return
+        self.done.emit((True, result))
 
 
 class SFTPConnectDialog(QDialog):
@@ -33,6 +67,9 @@ class SFTPConnectDialog(QDialog):
 
         known_hosts_path = str(Path.home() / ".nextgenfiler" / "known_hosts")
         self.sftp_manager = SFTPManager(known_hosts_path)
+        self._worker = None
+        self._closed = False
+        self._connect_params = None
 
         self.init_ui()
 
@@ -98,6 +135,9 @@ class SFTPConnectDialog(QDialog):
 
         main_layout.addWidget(form_group)
 
+        self.status_label = QLabel("")
+        main_layout.addWidget(self.status_label)
+
         # 2. 接続成功時のファイルプレビューテーブル
         preview_group = QGroupBox("リモートファイル一覧プレビュー")
         preview_layout = QVBoxLayout(preview_group)
@@ -137,37 +177,94 @@ class SFTPConnectDialog(QDialog):
             QMessageBox.warning(self, "入力エラー", "ポート番号は 1〜65535 の半角数字で入力してください。")
             return
 
-        while True:
-            try:
-                self.sftp_manager.connect(
-                    host, port, username,
-                    password=password, key_filename=key_filename, passphrase=passphrase,
-                )
-                break
-            except UnknownHostKeyError as exc:
-                if not self._confirm_unknown_host(exc.info):
-                    return
-                self.sftp_manager.trust_host_key(exc.info)
-            except ChangedHostKeyError as exc:
-                if not self._confirm_changed_host(exc.info):
-                    return
-                self.sftp_manager.forget_host(host, port)
-                self.sftp_manager.trust_host_key(exc.info)
-            except PassphraseRequired:
-                text, ok = QInputDialog.getText(
-                    self, "パスフレーズが必要です",
-                    "秘密鍵のパスフレーズを入力してください:",
-                    QLineEdit.Password,
-                )
-                if not ok:
-                    return
-                passphrase = text
-            except Exception as exc:  # noqa: BLE001 - 理由をそのまま見せる
-                QMessageBox.critical(self, "接続失敗", f"サーバーへの接続に失敗しました:\n{exc}")
-                return
+        self._connect_params = {
+            "host": host,
+            "port": port,
+            "username": username,
+            "password": password,
+            "key_filename": key_filename,
+            "passphrase": passphrase,
+        }
+        self._start_connect_attempt()
 
-        QMessageBox.information(self, "接続成功", f"SFTPサーバー ({host}:{port}) への接続に成功しました！")
-        self.load_remote_files()
+    def _start_connect_attempt(self):
+        """接続と一覧取得をワーカースレッドで実行する (UI を固めない)。"""
+        if self._worker is not None:
+            return
+        params = self._connect_params
+        self.btn_connect.setEnabled(False)
+        self.status_label.setText("接続中...")
+
+        def _connect_and_list():
+            self.sftp_manager.connect(
+                params["host"], params["port"], params["username"],
+                password=params["password"],
+                key_filename=params["key_filename"],
+                passphrase=params["passphrase"],
+            )
+            return self.sftp_manager.list_dir()
+
+        worker = _SFTPWorker(_connect_and_list, self)
+        worker.done.connect(self._on_connect_done)
+        self._worker = worker
+        worker.start()
+
+    def _on_connect_done(self, outcome):
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            worker.wait()
+            worker.deleteLater()
+        self.btn_connect.setEnabled(True)
+        if self._closed:
+            self.sftp_manager.disconnect()
+            return
+        ok, value = outcome
+        params = self._connect_params
+        if ok:
+            self.status_label.setText(
+                f"接続しました: {params['host']}:{params['port']}"
+            )
+            QMessageBox.information(
+                self, "接続成功",
+                f"SFTPサーバー ({params['host']}:{params['port']}) への接続に成功しました！",
+            )
+            self._show_entries(value)
+            return
+        exc = value
+        self.status_label.setText("")
+        if isinstance(exc, UnknownHostKeyError):
+            if not self._confirm_unknown_host(exc.info):
+                return
+            try:
+                self.sftp_manager.trust_host_key(exc.info)
+            except Exception as save_exc:  # noqa: BLE001
+                QMessageBox.critical(self, "保存失敗", f"ホスト鍵を保存できませんでした:\n{save_exc}")
+                return
+            self._start_connect_attempt()
+        elif isinstance(exc, ChangedHostKeyError):
+            if not self._confirm_changed_host(exc.info):
+                return
+            try:
+                # 古い鍵を先に消さず、原子的に置き換える
+                # (保存失敗時に既知鍵が消えて警告が弱くなるのを防ぐ)
+                self.sftp_manager.replace_host_key(exc.info)
+            except Exception as save_exc:  # noqa: BLE001
+                QMessageBox.critical(self, "保存失敗", f"ホスト鍵を保存できませんでした:\n{save_exc}")
+                return
+            self._start_connect_attempt()
+        elif isinstance(exc, PassphraseRequired):
+            text, accepted = QInputDialog.getText(
+                self, "パスフレーズが必要です",
+                "秘密鍵のパスフレーズを入力してください:",
+                QLineEdit.Password,
+            )
+            if not accepted:
+                return
+            params["passphrase"] = text
+            self._start_connect_attempt()
+        else:
+            QMessageBox.critical(self, "接続失敗", f"サーバーへの接続に失敗しました:\n{exc}")
 
     def _confirm_unknown_host(self, info) -> bool:
         reply = QMessageBox.question(
@@ -202,28 +299,66 @@ class SFTPConnectDialog(QDialog):
     # 一覧表示 (RemoteEntry の属性で読む)
     # ------------------------------------------------------------------
     def load_remote_files(self):
-        try:
-            entries = self.sftp_manager.list_dir()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "警告", f"ファイル一覧の取得中にエラーが発生しました: {exc}")
+        """一覧取得もワーカースレッドで行う。"""
+        if self._worker is not None:
             return
+        self.btn_connect.setEnabled(False)
+        self.status_label.setText("一覧を取得中...")
+        worker = _SFTPWorker(lambda: self.sftp_manager.list_dir(), self)
 
+        def _done(outcome):
+            self._worker = None
+            worker.wait()
+            worker.deleteLater()
+            self.btn_connect.setEnabled(True)
+            if self._closed:
+                return
+            ok, value = outcome
+            self.status_label.setText("")
+            if not ok:
+                QMessageBox.warning(self, "警告", f"ファイル一覧の取得中にエラーが発生しました: {value}")
+                return
+            self._show_entries(value)
+
+        worker.done.connect(_done)
+        self._worker = worker
+        worker.start()
+
+    def _show_entries(self, entries):
         self.table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             self.table.setItem(row, 0, QTableWidgetItem(entry.name))
             size_str = "<DIR>" if entry.is_dir else f"{file_ops.format_size(entry.size)}"
             self.table.setItem(row, 1, QTableWidgetItem(size_str))
             self.table.setItem(row, 2, QTableWidgetItem("フォルダ" if entry.is_dir else "ファイル"))
-            mtime_str = (
-                datetime.fromtimestamp(entry.mtime).strftime("%Y-%m-%d %H:%M") if entry.mtime else ""
-            )
+            mtime_str = ""
+            if entry.mtime:
+                try:
+                    mtime_str = datetime.fromtimestamp(entry.mtime).strftime("%Y-%m-%d %H:%M")
+                except (OSError, OverflowError, ValueError):
+                    mtime_str = ""  # 悪意ある/壊れたタイムスタンプで落とさない
             self.table.setItem(row, 3, QTableWidgetItem(mtime_str))
+
+    def _shutdown(self):
+        self._closed = True
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            # 実行中のワーカーは保持レジストリへ渡し、結果は捨てる。
+            # 接続が完了していた場合は切断する
+            try:
+                worker.done.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            worker.cancel()
+            retain_worker(worker)
+        self.sftp_manager.disconnect()
 
     def reject(self):
         # Esc では closeEvent が呼ばれないため、ここでも切断する
-        self.sftp_manager.disconnect()
+        self._shutdown()
         super().reject()
 
     def closeEvent(self, event):
-        self.sftp_manager.disconnect()
+        self._shutdown()
         event.accept()

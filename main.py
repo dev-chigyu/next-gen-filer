@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 
 # Windows のタスクバーで Python のアイコンとして扱われないようにする ID
@@ -18,7 +19,7 @@ APP_USER_MODEL_ID = "KotaOkano.NextGenFiler"
 LOG_FILE_NAME = "nextgenfiler.log"
 _logger = None
 _log_path = None
-_error_dialog_shown = False
+_error_dialog_shown_at = 0.0  # 最後にエラーダイアログを出した時刻 (monotonic)
 _error_bridge = None  # メインスレッドへエラー通知を渡す橋 (QObject、起動後に設定)
 
 
@@ -53,16 +54,22 @@ def _setup_logging():
 
 
 def _show_error_dialog():
-    """エラー発生とログの場所を知らせる (メインスレッドから呼ぶこと)。"""
-    global _error_dialog_shown
-    if _error_dialog_shown:
+    """エラー発生とログの場所を知らせる (メインスレッドから呼ぶこと)。
+
+    連続する例外でダイアログが連発しないよう60秒間は抑制するが、
+    一度出したら二度と出さない、ということはしない
+    (2件目以降のエラーも知らせるため)。
+    """
+    global _error_dialog_shown_at
+    now = time.monotonic()
+    if now - _error_dialog_shown_at < 60:
         return
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
 
         if QApplication.instance() is None:
             return
-        _error_dialog_shown = True
+        _error_dialog_shown_at = now
         message = "予期しないエラーが発生しました。"
         if _log_path:
             message += f"\n詳細はログファイルに記録されています:\n{_log_path}"
@@ -157,7 +164,11 @@ def main():
         sys.exit(1)
     logger.info("NextGenFiler v%s starting", __version__)
     _set_app_user_model_id()
-    app = QApplication(sys.argv)
+    try:
+        app = QApplication(sys.argv)
+    except Exception:
+        logger.exception("アプリケーションの初期化に失敗しました")
+        sys.exit(1)
     app.setOrganizationName("KotaOkano")
     app.setApplicationName("NextGenFiler")
     app.setApplicationVersion(__version__)
@@ -176,7 +187,11 @@ def main():
     from ui.app_icon import create_app_icon
 
     app.setWindowIcon(create_app_icon())
-    window = MainWindow()
+    try:
+        window = MainWindow()
+    except Exception:
+        logger.exception("メインウィンドウの作成に失敗しました")
+        sys.exit(1)
     window.show()
     sys.exit(app.exec())
 
