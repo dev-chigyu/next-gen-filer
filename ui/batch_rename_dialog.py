@@ -1,3 +1,4 @@
+import logging
 import os
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, 
@@ -7,6 +8,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from core import file_ops
 from core.file_ops import validate_item_name
+
+logger = logging.getLogger("NextGenFiler.batch_rename")
 
 class BatchRenameDialog(QDialog):
     """複数ファイルの一括リネームを行うダイアログ"""
@@ -28,7 +31,9 @@ class BatchRenameDialog(QDialog):
         settings_layout.addWidget(QLabel("モード:"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["文字列置換", "連番付与", "接頭辞・接尾辞追加"])
-        self.mode_combo.currentIndexChanged.connect(self.update_preview)
+        # currentIndexChanged は末尾で on_mode_changed にだけ接続する
+        # (update_preview を先に接続すると、モード切替時に古い入力欄で
+        #  無駄なプレビュー計算が1回走る。on_mode_changed 内で更新する)
         settings_layout.addWidget(self.mode_combo)
         
         layout.addLayout(settings_layout)
@@ -84,6 +89,7 @@ class BatchRenameDialog(QDialog):
             item = self.param_layout.takeAt(0)
             if item.widget():
                 item.widget().setParent(None)
+                item.widget().deleteLater()  # 外した入力欄をリークさせない
 
         if index == 0:  # 文字列置換
             self.lbl_find = QLabel("検索:")
@@ -205,7 +211,7 @@ class BatchRenameDialog(QDialog):
             if e[3] is not None or e[1] == e[2]:
                 continue
             target = os.path.join(os.path.dirname(e[0]), e[2])
-            if os.path.exists(target) and os.path.normpath(target).casefold() not in moving:
+            if os.path.lexists(target) and os.path.normpath(target).casefold() not in moving:
                 e[3] = "同じ名前のファイルが既にあります"
         return entries
 
@@ -252,17 +258,27 @@ class BatchRenameDialog(QDialog):
             renamed = file_ops.batch_rename(pairs)
         except file_ops.BatchRenameError as exc:
             if exc.rollback_failures:
+                # 一時名と元の名前の対応が失われないよう、全件をログに残す
+                for current, original, reason in exc.rollback_failures:
+                    logger.error(
+                        "一括リネームで元の名前に戻せませんでした: %s (元: %s) %s",
+                        current, original, reason,
+                    )
                 lines = [
                     f"{os.path.basename(original)} は元の名前に戻せず、"
                     f"「{current}」に残っています（{reason}）"
-                    for current, original, reason in exc.rollback_failures[:10]
+                    for current, original, reason in exc.rollback_failures
                 ]
-                if len(exc.rollback_failures) > 10:
-                    lines.append(f"…他 {len(exc.rollback_failures) - 10} 件")
-                QMessageBox.warning(
-                    self, "リネームに失敗しました",
-                    f"{exc}\n\n次の項目は元の名前に戻せませんでした。"
-                    "手作業で名前を戻してください:\n" + "\n".join(lines))
+                box = QMessageBox(
+                    QMessageBox.Warning,
+                    "リネームに失敗しました",
+                    f"{exc}\n\n次の {len(lines)} 件は元の名前に戻せませんでした。"
+                    "手作業で名前を戻してください（詳細に全件を表示します）:",
+                    QMessageBox.Ok,
+                    self,
+                )
+                box.setDetailedText("\n".join(lines))
+                box.exec()
             else:
                 QMessageBox.warning(
                     self, "リネームに失敗しました",

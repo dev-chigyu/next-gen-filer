@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import atexit
 import datetime
 import os
 import re
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import weakref
 
 from PySide6.QtCore import (
@@ -161,6 +163,11 @@ def cleanup_temp_extract_dirs():
     while _TEMP_EXTRACT_DIRS:
         path = _TEMP_EXTRACT_DIRS.pop()
         shutil.rmtree(path, ignore_errors=True)
+
+
+# ウィンドウを閉じる以外の終了経路でも一時フォルダを掃除する
+# (main.py の aboutToQuit でも呼ばれる。二重に呼ばれても問題ない)
+atexit.register(cleanup_temp_extract_dirs)
 
 
 # ----------------------------------------------------------------------
@@ -1082,7 +1089,8 @@ class FolderSearchWorker(QThread):
                     break
         except Exception:  # noqa: BLE001 - 検索中のエラーで落とさない
             pass
-        self.done.emit(count, truncated)
+        if not self._cancelled:
+            self.done.emit(count, truncated)
 
 
 class FileOperationWorker(QThread):
@@ -1315,6 +1323,7 @@ class PaneWidget(QWidget):
         self._applying_view_settings = False
         self._folder_search_worker: "FolderSearchWorker | None" = None
         self._folder_search_tab: "FileTab | None" = None
+        self._size_worker = None  # 選択中フォルダのサイズ計算ワーカー
         self._archive_worker: "ArchiveWorker | None" = None
         self._archive_progress: "QProgressDialog | None" = None
         self._archive_kind = ""
@@ -1695,6 +1704,8 @@ class PaneWidget(QWidget):
         if widget is self._folder_search_tab:
             self._stop_folder_search()
             self._folder_search_tab = None
+            if self.folder_search_input.text():
+                self.folder_search_input.clear()
         self.tab_widget.removeTab(index)
         if widget is not None:
             widget.deleteLater()  # モデルごと解放する
@@ -1986,11 +1997,15 @@ class PaneWidget(QWidget):
     _EXECUTABLE_SUFFIXES = (
         ".exe", ".bat", ".cmd", ".ps1", ".lnk", ".scr", ".msi",
         ".com", ".vbs", ".js", ".jse", ".wsf", ".hta", ".jar",
+        ".url", ".pif", ".cpl", ".reg", ".chm", ".msc", ".py", ".pyw",
+        ".sh", ".svg", ".html", ".htm",
     )
 
     def _open_archive_entry(self, archive: str, inner: str):
         """アーカイブ内のファイルを1つだけ展開して、関連付けられたアプリで開く。"""
-        if inner.lower().endswith(self._EXECUTABLE_SUFFIXES):
+        # 末尾のドット / 空白は Windows で取り除かれて実行されるため、
+        # 判定前に取り除く ("evil.exe." や "evil.bat " のすり抜け防止)
+        if inner.lower().rstrip(" .").endswith(self._EXECUTABLE_SUFFIXES):
             # 信頼できない ZIP 内のプログラムを無確認で実行しない
             reply = QMessageBox.question(
                 self,
@@ -2039,6 +2054,10 @@ class PaneWidget(QWidget):
                 archive, inner, dest_dir=temp_dir, allow_oversize=allow_oversize
             )
         except Exception as exc:  # noqa: BLE001
+            # 展開に失敗したら一時フォルダをその場で掃除する (リーク防止)
+            if temp_dir in _TEMP_EXTRACT_DIRS:
+                _TEMP_EXTRACT_DIRS.remove(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
             self._warn(f"ファイルを開けませんでした:\n{exc}")
             return
         self._open_file(extracted)
@@ -2083,7 +2102,9 @@ class PaneWidget(QWidget):
         try:
             wt = shutil.which("wt")
             if wt:
-                subprocess.Popen([wt, "-d", native(path)])
+                # -d <path> だとフォルダ名の ";" が Windows Terminal の
+                # コマンド区切りと解釈されうるため、cwd で開く
+                subprocess.Popen([wt], cwd=path)
                 return
             powershell = shutil.which("powershell") or shutil.which("pwsh")
             if powershell:
@@ -2248,9 +2269,16 @@ class PaneWidget(QWidget):
 
         # フォルダが1つだけ選ばれているときは、中身の合計サイズも数えて表示する
         selected = tab.selected_paths()
+        # 前のサイズ計算が残っていたら止めてから次を始める
+        # (選択を動かすたびにワーカーと I/O が増殖しないように)
+        if self._size_worker is not None:
+            self._size_worker.cancel()
+            self._size_worker = None
         if dirs == 1 and files == 0 and len(selected) == 1 and not tab.in_archive:
             self.set_status("選択中: フォルダ 1個  |  合計サイズ: 計算中...")
-            start_folder_size_worker(selected[0], self._on_folder_size_ready)
+            self._size_worker = start_folder_size_worker(
+                selected[0], self._on_folder_size_ready
+            )
 
     def _on_folder_size_ready(self, path: str, size: int):
         tab = self.current_tab()
@@ -2422,8 +2450,14 @@ class PaneWidget(QWidget):
         on_conflict = file_ops.ZIP_CONFLICT_SKIP
         try:
             conflicts = file_ops.find_zip_extract_conflicts(archive, dest_dir)
-        except Exception:  # noqa: BLE001 - 確認できなければ安全側 (スキップ) で進む
-            conflicts = []
+        except Exception as exc:  # noqa: BLE001
+            # 衝突を確認できないまま展開に進むと無確認上書きになりうるため、
+            # 知らせて中止する
+            self._warn(
+                "同名の項目があるか確認できなかったため、展開を中止しました:\n"
+                f"{exc}"
+            )
+            return
         if conflicts:
             listing = "\n".join(f"  ・{name}" for name in conflicts[:5])
             if len(conflicts) > 5:
@@ -2733,31 +2767,52 @@ class PaneWidget(QWidget):
         """ファイル操作 / ZIP 処理のワーカーが実行中かどうか。"""
         return self._worker is not None or self._archive_worker is not None
 
-    def cancel_workers_and_wait(self):
+    def cancel_workers_and_wait(self, timeout_seconds: float = 5.0):
         """実行中ワーカーをキャンセルして終了を待つ (アプリ終了時用)。
 
         done シグナルの終了処理 (_on_operation_finished 等) と競合しないよう、
         先に参照を切り離してシグナル接続も解除してから待つ。
+        応答しない共有フォルダ等でワーカーが詰まっていても終了できなく
+        ならないよう、全体で timeout_seconds 秒を上限に待つ。
         """
+        deadline = time.monotonic() + timeout_seconds
         worker, progress = self._worker, self._progress
         self._worker = self._progress = None
         archive_worker, archive_progress = self._archive_worker, self._archive_progress
         self._archive_worker = self._archive_progress = None
         folder_search = self._folder_search_worker
         self._folder_search_worker = None
+        if self._size_worker is not None:
+            self._size_worker.cancel()
+            self._size_worker = None
+
+        def _wait(w):
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not w.wait(remaining_ms):
+                # 時間内に終わらなければ終了を優先する (参照は保持レジストリへ)
+                retain_worker(w)
+                return
+            w.deleteLater()
+
         if folder_search is not None:
+            for signal in (folder_search.found, folder_search.done):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
             folder_search.cancel()
-            folder_search.wait()
-            folder_search.deleteLater()
+            _wait(folder_search)
         for w, p in ((worker, progress), (archive_worker, archive_progress)):
             if p is not None:
                 p.hide()
                 p.deleteLater()
             if w is not None:
-                try:
-                    w.done.disconnect()
-                except (RuntimeError, TypeError):
-                    pass
+                for signal_name in ("progressed", "overall", "found", "done"):
+                    signal = getattr(w, signal_name, None)
+                    if signal is not None:
+                        try:
+                            signal.disconnect()
+                        except (RuntimeError, TypeError):
+                            pass
                 w.cancel()
-                w.wait()
-                w.deleteLater()
+                _wait(w)

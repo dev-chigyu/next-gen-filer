@@ -115,19 +115,25 @@ class QuickLookDialog(QDialog):
             class _LocalOnlyPage(QWebEnginePage):
                 """初期表示のローカルファイル以外への遷移を拒否する。"""
 
-                def __init__(self, parent=None):
+                def __init__(self, initial_url, parent=None):
                     super().__init__(parent)
+                    self._initial_url = initial_url
                     self._initial_pending = True
 
                 def acceptNavigationRequest(self, url, nav_type, is_main_frame):
                     if is_main_frame:
-                        if self._initial_pending:
+                        # 初回ロードは、表示対象ファイルそのものの場合だけ許可
+                        if self._initial_pending and url == self._initial_url:
                             self._initial_pending = False
                             return True
                         return False
-                    return url.scheme() in ("file", "about", "data", "qrc")
+                    # サブフレーム (iframe 等) は about:blank 以外を許可しない。
+                    # file / data / qrc の無条件許可は、ローカルHTMLから
+                    # 別ローカルファイルを読ませる経路になるため
+                    return url.scheme() == "about"
 
-            view.setPage(_LocalOnlyPage(view))
+            initial_url = QUrl.fromLocalFile(os.path.abspath(self.file_path))
+            view.setPage(_LocalOnlyPage(initial_url, view))
         except Exception:
             view.deleteLater()
             return False
@@ -138,11 +144,13 @@ class QuickLookDialog(QDialog):
             settings = view.settings()
             settings.setAttribute(WA.JavascriptEnabled, False)
             settings.setAttribute(WA.LocalContentCanAccessRemoteUrls, False)
+            # ローカルHTMLから他のローカルファイルへアクセスさせない
+            settings.setAttribute(WA.LocalContentCanAccessFileUrls, False)
             settings.setAttribute(WA.PluginsEnabled, False)
         except Exception:
             view.deleteLater()
             return False
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(self.file_path)))
+        view.setUrl(initial_url)
         self._layout.addWidget(view)
         return True
 

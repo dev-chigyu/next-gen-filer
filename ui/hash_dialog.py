@@ -175,13 +175,25 @@ class HashDialog(QDialog):
         retain_worker(worker)
 
     def _cancel_calculation(self):
-        if self._worker is not None:
-            self._worker.cancel()
+        worker = self._worker
+        if worker is not None:
+            # キャンセル後にキュー済みの完了 / 失敗通知が届いて
+            # 「キャンセルしました」を上書きしないよう、先に切断する
+            for signal in (worker.progressed, worker.done, worker.failed):
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            worker.cancel()
+            self._worker = None
+            retain_worker(worker)
         self.cancel_button.setEnabled(False)
         self.match_label.setText("計算をキャンセルしました")
         self.match_label.setStyleSheet("font-weight: bold; color: #888;")
 
     def _on_done(self, digest: str):
+        if self.sender() is not self._worker:
+            return  # キャンセル / 再計算前の古いワーカーの結果は捨てる
         self._digest = digest
         self.result_edit.setText(digest)
         self.progress_bar.setValue(100)
@@ -190,6 +202,8 @@ class HashDialog(QDialog):
         self._update_match()
 
     def _on_failed(self, message: str):
+        if self.sender() is not self._worker:
+            return
         self.progress_bar.setValue(0)
         self.cancel_button.setEnabled(False)
         self.match_label.setText(f"計算できませんでした: {message}")
@@ -215,6 +229,13 @@ class HashDialog(QDialog):
     def closeEvent(self, event):
         self._stop_worker()
         super().closeEvent(event)
+
+    def accept(self):
+        # 「閉じる」ボタンは accept() を呼ぶ。accept() は closeEvent() を
+        # 経由しないため、ここでもワーカーを止めないと実行中スレッドが
+        # ダイアログと一緒に破棄されてクラッシュする
+        self._stop_worker()
+        super().accept()
 
     def reject(self):
         self._stop_worker()

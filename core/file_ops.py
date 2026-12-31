@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 import os
 import shutil
 import stat
@@ -16,6 +17,8 @@ except ImportError:  # pragma: no cover - 環境による
     _send2trash = None
 
 TRASH_AVAILABLE = _send2trash is not None
+
+logger = logging.getLogger("NextGenFiler.file_ops")
 
 COPY_CHUNK_SIZE = 1024 * 1024  # チャンクコピーの読み書き単位 (1 MiB)
 
@@ -95,7 +98,37 @@ def _is_inside(path: str, parent: str) -> bool:
 
 
 def _same_dir(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    # ジャンクション / シンボリックリンク経由でも同じ実フォルダなら同一とみなす
+    # (abspath だけだと、リンク経由で自分自身へ移動して上書き・削除しうる)
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def is_junction(path: str) -> bool:
+    """Windows のジャンクション (ディレクトリジャンクション) かどうか。
+
+    Python 3.12+ の os.path.isjunction を使い、無い環境では再解析ポイント
+    属性で判定する。ジャンクションは os.path.islink() が False になるため、
+    islink だけではリンク先の実体を通常フォルダと誤認してしまう。
+    """
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            return bool(isjunction(path))
+        except OSError:
+            return False
+    if os.name != "nt":
+        return False
+    try:
+        attrs = os.lstat(path).st_file_attributes  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        return False
+    # FILE_ATTRIBUTE_REPARSE_POINT。シンボリックリンクも再解析ポイントなので除く
+    return bool(attrs & 0x400) and not os.path.islink(path)
+
+
+def is_link_like(path: str) -> bool:
+    """シンボリックリンクまたはジャンクション (実体をたどってはいけない項目) か。"""
+    return os.path.islink(path) or is_junction(path)
 
 
 def _require_exists(path: str) -> None:
@@ -209,7 +242,12 @@ def batch_rename(pairs: list, rename_func=None) -> list:
     if not targets:
         return []
 
-    sources = {os.path.normcase(os.path.abspath(old)) for old, _new in targets}
+    sources = set()
+    for old, _new in targets:
+        key = os.path.normcase(os.path.abspath(old))
+        if key in sources:
+            raise BatchRenameError(f"リネーム対象が重複しています: {old}")
+        sources.add(key)
     seen_targets = set()
     for old, new in targets:
         _require_exists(old)
@@ -240,7 +278,7 @@ def batch_rename(pairs: list, rename_func=None) -> list:
         for old, new in targets:
             rename(temp_paths[old], new)
             current[old] = new
-    except Exception as exc:
+    except BaseException as exc:
         failures = _rollback_batch_rename(targets, temp_paths, current, rename)
         raise BatchRenameError(
             f"一括リネームに失敗しました: {exc}", rollback_failures=failures
@@ -269,6 +307,10 @@ def _rollback_batch_rename(targets: list, temp_paths: dict, current: dict, renam
         cur = current.get(old)
         if cur is None or cur == old:
             continue  # 未退避 (元のまま) か、1) で戻せなかった項目
+        if os.path.lexists(old):
+            # 退避中に他プロセスが同じ名前を作っていたら上書きしない
+            failures.append((cur, old, "元の名前の項目が既にあります"))
+            continue
         try:
             rename(cur, old)
             current[old] = old
@@ -316,8 +358,9 @@ def _remove_file(path: str) -> None:
 
 
 def _remove_quietly(path: str) -> None:
+    """一時ファイルを消す。読み取り専用属性が付いていても消せるようにする。"""
     try:
-        os.remove(path)
+        _remove_file(path)
     except OSError:
         pass
 
@@ -351,6 +394,7 @@ def list_named_streams(path: str) -> list:
     ]
     kernel32.FindNextStreamW.restype = wintypes.BOOL
     kernel32.FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_FindStreamData)]
+    kernel32.FindClose.restype = wintypes.BOOL
     kernel32.FindClose.argtypes = [wintypes.HANDLE]
 
     data = _FindStreamData()
@@ -360,7 +404,9 @@ def list_named_streams(path: str) -> list:
         # 38 = ERROR_HANDLE_EOF (ストリーム無し)、1 / 50 = 未対応ファイルシステム
         if error in (1, 38, 50):
             return []
-        raise OSError(error, f"付随データを確認できませんでした: {path}")
+        raise OSError(
+            None, f"付随データを確認できませんでした: {path}", None, error
+        )
     names = []
     try:
         while True:
@@ -368,6 +414,17 @@ def list_named_streams(path: str) -> list:
             if name and name != "::$DATA":
                 names.append(name)
             if not kernel32.FindNextStreamW(handle, ctypes.byref(data)):
+                error = ctypes.get_last_error()
+                # 38 = ERROR_HANDLE_EOF (列挙完了)。それ以外は列挙途中の
+                # エラーなので、不完全な一覧を黙って返さず例外にする
+                # (残りの付随データがサイレントに消えるのを防ぐ)
+                if error not in (0, 38):
+                    raise OSError(
+                        None,
+                        f"付随データを確認できませんでした: {path}",
+                        None,
+                        error,
+                    )
                 break
     finally:
         kernel32.FindClose(handle)
@@ -384,6 +441,8 @@ def _copy_named_streams(src: str, dest: str) -> None:
         try:
             with open(src + name, "rb") as inp, open(dest + name, "wb") as out:
                 shutil.copyfileobj(inp, out, COPY_CHUNK_SIZE)
+                out.flush()
+                os.fsync(out.fileno())
         except OSError as exc:
             raise OSError(
                 "ファイルの付随データをコピーできませんでした"
@@ -392,28 +451,35 @@ def _copy_named_streams(src: str, dest: str) -> None:
 
 
 def find_items_with_named_streams(paths) -> list:
-    """paths (フォルダは再帰) の中で付随データを持つファイルのリストを返す。
+    """paths (フォルダは再帰) の中で付随データを持つ項目のリストを返す。
 
-    Windows 以外では常に空リスト。移動前に UI が確認を出すために使う。
+    フォルダ自体の付随データも走査する。ジャンクション / リンクの先は
+    たどらない。Windows 以外では常に空リスト。移動前に UI が確認を
+    出すために使う。確認に失敗した項目は「付随データなし」とは扱わず、
+    ログに残したうえで確認対象に含める (安全側に倒して確認を出す)。
     """
     if os.name != "nt":
         return []
     found = []
     for path in paths:
-        if os.path.isdir(path) and not os.path.islink(path):
-            candidates = (
-                os.path.join(dirpath, name)
-                for dirpath, _dirs, files in os.walk(path)
-                for name in files
-            )
-        else:
-            candidates = iter([path])
+        candidates = [path]
+        if os.path.isdir(path) and not is_link_like(path):
+            for dirpath, dirs, files in os.walk(path):
+                # ジャンクション / リンク先へは踏み込まない
+                dirs[:] = [
+                    d for d in dirs if not is_link_like(os.path.join(dirpath, d))
+                ]
+                candidates.extend(os.path.join(dirpath, d) for d in dirs)
+                candidates.extend(os.path.join(dirpath, name) for name in files)
         for candidate in candidates:
             try:
                 if list_named_streams(candidate):
                     found.append(candidate)
-            except OSError:
-                continue
+            except OSError as exc:
+                logger.warning(
+                    "付随データを確認できませんでした: %s (%s)", candidate, exc
+                )
+                found.append(candidate)
     return found
 
 
@@ -426,10 +492,15 @@ def _staging_path(dest_dir: str) -> str:
 
 
 def _remove_any(path: str) -> None:
-    """ファイル / フォルダ / リンクを消す。無ければ何もしない。"""
+    """ファイル / フォルダ / リンクを消す。無ければ何もしない。
+
+    ジャンクションはリンク先を消さず、ジャンクション自体だけを外す。
+    """
     if not os.path.lexists(path):
         return
-    if os.path.isdir(path) and not os.path.islink(path):
+    if is_junction(path):
+        os.rmdir(path)
+    elif os.path.isdir(path) and not os.path.islink(path):
         _rmtree(path)
     else:
         _remove_file(path)
@@ -449,16 +520,30 @@ def _swap_into_place(staged: str, dest: str) -> None:
     os.rename(dest, backup)
     try:
         os.rename(staged, dest)
-    except BaseException:
+    except BaseException as exc:
         try:
             os.rename(backup, dest)
-        except OSError:
-            pass  # 戻せない場合は退避が残る (データ自体は消えていない)
+        except OSError as restore_exc:
+            # 戻せなかった場合は、元の項目が退避先に残っていることを
+            # 退避パス付きで知らせる (黙って「消えた」ように見せない)
+            logger.error(
+                "差し替えに失敗し、元の項目を戻せませんでした: %s -> %s (%s)",
+                backup, dest, restore_exc,
+            )
+            raise OSError(
+                "差し替えに失敗し、元の項目を元の場所に戻せませんでした。"
+                f"元の項目は次の場所に残っています: {backup}"
+            ) from exc
         raise
     try:
         _remove_any(backup)
-    except OSError:
-        pass  # 差し替え自体は完了。旧項目の残骸は手動で消せる
+    except OSError as exc:
+        # 差し替え自体は完了しているが、旧項目の残骸が残ったことは知らせる
+        logger.warning("旧項目の退避を削除できませんでした: %s (%s)", backup, exc)
+        raise OSError(
+            "差し替えは完了しましたが、古い項目を削除できませんでした。"
+            f"次の場所に残っています: {backup}"
+        ) from exc
 
 
 def _copy_file_chunked(
@@ -496,6 +581,14 @@ def _copy_file_chunked(
         # 付随データのコピーが PermissionError で失敗してしまう
         _copy_named_streams(src, tmp_path)
         shutil.copystat(src, tmp_path)
+        if os.path.lexists(dest) and not os.path.isdir(dest):
+            # 既存の宛先が読み取り専用だと Windows の os.replace が
+            # PermissionError になるため、先に書き込み可能にしておく
+            # (フォルダ統合で読み取り専用ファイルを置き換える場合)
+            try:
+                os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
         os.replace(tmp_path, dest)
     except BaseException:
         _remove_quietly(tmp_path)
@@ -506,15 +599,37 @@ def _copy_file_chunked(
 
 def _folder_total_size(root: str) -> int:
     total = 0
-    for dirpath, _dirs, files in os.walk(root):
+    for dirpath, dirs, files in os.walk(root):
+        # ジャンクション / リンク先の実体は数えない (踏み込まない)
+        dirs[:] = [d for d in dirs if not is_link_like(os.path.join(dirpath, d))]
         for name in files:
             fp = os.path.join(dirpath, name)
-            if not os.path.islink(fp):
+            if not is_link_like(fp):
                 try:
                     total += os.path.getsize(fp)
                 except OSError:
                     pass
     return total
+
+
+def _copy_link(src: str, dest: str) -> None:
+    """シンボリックリンク / ジャンクションを、実体をたどらずリンクとして複製する。"""
+    if is_junction(src):
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(os.path.realpath(src), dest)
+            return
+        except (ImportError, OSError) as exc:
+            raise OSError(
+                f"ジャンクションを複製できませんでした: {src}"
+            ) from exc
+    os.symlink(os.readlink(src), dest)
+    try:
+        st = os.lstat(src)
+        os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        pass
 
 
 def _copy_tree_chunked(
@@ -538,28 +653,26 @@ def _copy_tree_chunked(
             os.makedirs(target_dir, exist_ok=True)
             for d in list(dirs):
                 full = os.path.join(dirpath, d)
-                if os.path.islink(full):  # フォルダへのリンクはリンクとして複製する
+                if is_link_like(full):  # フォルダへのリンクはリンクとして複製する
+                    # ジャンクションは os.walk が実フォルダとして辿りうるため、
+                    # 必ずここで dirs から外してリンク先へ踏み込まない
+                    dirs.remove(d)
                     link_dest = os.path.join(target_dir, d)
                     if os.path.lexists(link_dest):
                         if not merge:
                             continue
-                        if os.path.isdir(link_dest) and not os.path.islink(link_dest):
-                            dirs.remove(d)  # 実フォルダが既にあるならそちらを残す
-                            continue
-                        _remove_file(link_dest)
-                    os.symlink(os.readlink(full), link_dest)
-                    dirs.remove(d)
+                        if os.path.isdir(link_dest) and not is_link_like(link_dest):
+                            continue  # 実フォルダが既にあるならそちらを残す
+                        _remove_any(link_dest)
+                    _copy_link(full, link_dest)
             for name in files:
                 _check_cancelled(is_cancelled)
                 full = os.path.join(dirpath, name)
                 target = os.path.join(target_dir, name)
-                if os.path.islink(full):
+                if is_link_like(full):
                     if merge and os.path.lexists(target):
-                        if os.path.isdir(target) and not os.path.islink(target):
-                            _rmtree(target)
-                        else:
-                            _remove_file(target)
-                    os.symlink(os.readlink(full), target)
+                        _remove_any(target)
+                    _copy_link(full, target)
                     continue
                 size = os.path.getsize(full)
                 _copy_file_chunked(full, target, progress, is_cancelled, done, total)
@@ -597,9 +710,9 @@ def _resolve_dest(src: str, dest_dir: str, on_conflict: str):
     if (
         on_conflict == CONFLICT_MERGE
         and os.path.isdir(src)
-        and not os.path.islink(src)
+        and not is_link_like(src)
         and os.path.isdir(dest)
-        and not os.path.islink(dest)
+        and not is_link_like(dest)
     ):
         return dest, True
     if on_conflict in (CONFLICT_OVERWRITE, CONFLICT_MERGE):
@@ -640,10 +753,10 @@ def copy_item(
     # 既存の dest (置換対象) がそのまま残る
     staged = _staging_path(dest_dir)
     try:
-        if os.path.isdir(src) and not os.path.islink(src):
+        if os.path.isdir(src) and not is_link_like(src):
             _copy_tree_chunked(src, staged, progress, is_cancelled)
-        elif os.path.islink(src):
-            shutil.copy2(src, staged, follow_symlinks=False)
+        elif is_link_like(src):
+            _copy_link(src, staged)
         else:
             _copy_file_chunked(src, staged, progress, is_cancelled)
     except BaseException:
@@ -701,10 +814,10 @@ def move_item(
     # 中断・失敗時は既存の dest も移動元もそのまま残る
     staged = _staging_path(dest_dir)
     try:
-        if os.path.isdir(src) and not os.path.islink(src):
+        if os.path.isdir(src) and not is_link_like(src):
             _copy_tree_chunked(src, staged, progress, is_cancelled)
-        elif os.path.islink(src):
-            shutil.copy2(src, staged, follow_symlinks=False)
+        elif is_link_like(src):
+            _copy_link(src, staged)
         else:
             _copy_file_chunked(src, staged, progress, is_cancelled)
     except BaseException:
@@ -730,7 +843,9 @@ def delete_item(path: str, permanent: bool = False) -> None:
         _send2trash(os.path.normpath(path))
         return
 
-    if os.path.isdir(path) and not os.path.islink(path):
+    if is_junction(path):
+        os.rmdir(path)  # リンク先は消さず、ジャンクション自体だけを外す
+    elif os.path.isdir(path) and not os.path.islink(path):
         _rmtree(path)
     else:
         _remove_file(path)
@@ -814,18 +929,26 @@ def create_zip(
     total = 0
     for p in paths:
         parent = os.path.dirname(os.path.abspath(p))
-        if os.path.isdir(p) and not os.path.islink(p):
+        if os.path.isdir(p) and not is_link_like(p):
             for dirpath, dirs, files in os.walk(p):
+                # ジャンクション / リンク先へは踏み込まない
+                dirs[:] = [
+                    d for d in dirs if not is_link_like(os.path.join(dirpath, d))
+                ]
                 dirs.sort()
                 for name in sorted(files):
                     full = os.path.join(dirpath, name)
-                    if os.path.islink(full):
+                    if is_link_like(full):
                         continue  # リンクは実体をたどらず格納しない
                     entries.append((full, os.path.relpath(full, parent)))
                     try:
                         total += os.path.getsize(full)
                     except OSError:
                         pass
+        elif is_junction(p):
+            # ジャンクション自体は ZIP に格納できない。リンク先の実体を
+            # 黙って格納しないよう、明示的にエラーにする
+            raise ValueError(f"ジャンクションは圧縮できません: {p}")
         else:
             entries.append((p, _name_of(p)))
             try:
@@ -1062,11 +1185,17 @@ def find_zip_extract_conflicts(archive: str, dest_dir: str) -> list:
             # 途中のフォルダの位置にファイル等があると、その下は展開できない
             for i in range(1, len(parts)):
                 ancestor = os.path.join(dest_abs, *parts[:i])
-                if os.path.lexists(ancestor) and not os.path.isdir(ancestor):
+                if os.path.lexists(ancestor) and (
+                    not os.path.isdir(ancestor) or is_link_like(ancestor)
+                ):
                     conflict = True
                     break
             if not conflict and os.path.lexists(target):
-                if not (info.is_dir() and os.path.isdir(target) and not os.path.islink(target)):
+                if not (
+                    info.is_dir()
+                    and os.path.isdir(target)
+                    and not is_link_like(target)
+                ):
                     conflict = True
             if conflict:
                 seen.add(rel)
@@ -1109,8 +1238,6 @@ def extract_zip(
     dest_abs = os.path.abspath(dest_dir)
     dest_real = os.path.normcase(os.path.realpath(dest_abs))
 
-    created: list = []
-    seen_top: set = set()
     with zipfile.ZipFile(archive) as zf:
         infos = zf.infolist()
         total = _check_zip_extract_limits(infos, dest_abs, allow_oversize)
@@ -1122,10 +1249,10 @@ def extract_zip(
             staged_dirs: list = []  # 最終パス (フォルダ項目分)
             for info in infos:
                 _check_cancelled(is_cancelled)
-                parts = [p for p in info.filename.replace("\\", "/").split("/") if p not in ("", ".")]
-                if not parts or any(p == ".." for p in parts):
+                parts = _zip_entry_parts(info.filename)
+                if not parts:
                     done += info.file_size
-                    continue  # 外側への展開や空の名前は受け付けない
+                    continue  # 外側への展開・危険な名前・空の名前は受け付けない
                 target = os.path.join(dest_abs, *parts)
                 if os.path.normcase(target) != os.path.normcase(dest_abs) and not _is_inside(target, dest_abs):
                     done += info.file_size
@@ -1133,10 +1260,6 @@ def extract_zip(
                 if not _realpath_inside(target, dest_real):
                     done += info.file_size
                     continue  # リンク経由で展開先の外へ出る項目は展開しない
-                top = os.path.join(dest_abs, parts[0])
-                if parts[0] not in seen_top:
-                    seen_top.add(parts[0])
-                    created.append(top)
                 if info.is_dir():
                     staged_dirs.append(target)
                 else:
@@ -1161,19 +1284,55 @@ def extract_zip(
                     progress(done, total)
             # 全部の展開と検証が成功したので、本来の場所へ移す
             blocked_dirs = []  # スキップしたフォルダ (同名ファイルがある等)
+            extracted_tops: list = []  # 実際に展開したトップレベル項目
+            seen_tops: set = set()
+
+            def _note_extracted(target_path: str) -> None:
+                rel = os.path.relpath(target_path, dest_abs)
+                top_name = rel.split(os.sep)[0]
+                if top_name not in seen_tops:
+                    seen_tops.add(top_name)
+                    extracted_tops.append(os.path.join(dest_abs, top_name))
+
             for dir_path in staged_dirs:
-                if os.path.lexists(dir_path) and not os.path.isdir(dir_path):
+                # 作成直前に実パスを再確認する (途中にリンクが挟まっていたら
+                # 展開先の外へフォルダを作らない)
+                parent_dir = os.path.dirname(dir_path)
+                if not _realpath_inside(parent_dir, dest_real):
+                    blocked_dirs.append(dir_path)
+                    continue
+                if os.path.lexists(dir_path) and (
+                    not os.path.isdir(dir_path) or is_link_like(dir_path)
+                ):
                     if on_conflict == ZIP_CONFLICT_SKIP:
                         blocked_dirs.append(dir_path)
                         continue
-                    _remove_any(dir_path)  # 全項目の展開が済んでいるので安全
-                os.makedirs(dir_path, exist_ok=True)
+                    # 既存項目を即削除せず、空フォルダと退避方式で差し替える
+                    # (失敗したら既存項目が戻る)
+                    empty_dir = tempfile.mkdtemp(
+                        prefix=".ngf-stage-dir-", dir=dest_abs
+                    )
+                    try:
+                        _swap_into_place(empty_dir, dir_path)
+                    except BaseException:
+                        try:
+                            _remove_any(empty_dir)
+                        except OSError:
+                            pass
+                        raise
+                else:
+                    os.makedirs(dir_path, exist_ok=True)
+                _note_extracted(dir_path)
             for staged_path, target in staged:
                 if any(_is_inside(target, blocked) for blocked in blocked_dirs):
                     continue
                 if on_conflict == ZIP_CONFLICT_SKIP and os.path.lexists(target):
                     continue  # 既存項目を残す (無確認上書きをしない)
                 parent_dir = os.path.dirname(target)
+                # 親フォルダを作る前に実パスを確認する (リンク経由で
+                # 展開先の外へフォルダを作らない)
+                if not _realpath_inside(parent_dir, dest_real):
+                    continue
                 try:
                     os.makedirs(parent_dir, exist_ok=True)
                 except OSError:
@@ -1186,11 +1345,13 @@ def extract_zip(
                 # 退避→差し替え方式なので、種類が違う既存項目 (フォルダ等) も
                 # 失敗時に元へ戻せる
                 _swap_into_place(staged_path, target)
+                _note_extracted(target)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
     if progress is not None and total == 0:
         progress(0, 0)
-    return created
+    # 実際に展開したトップレベル項目だけを返す (全件スキップなら空リスト)
+    return extracted_tops
 
 
 # ----------------------------------------------------------------------
@@ -1208,10 +1369,24 @@ class ArchiveEntry:
 
 
 def _zip_entry_parts(filename: str) -> list:
-    """ZIP 内の名前をパーツに分解する。外側を指す要素を含む場合は空リスト (不正)。"""
+    """ZIP 内の名前をパーツに分解する。不正な名前を含む場合は空リスト。
+
+    外側を指す要素 ("..") に加え、Windows で危険・作成不能な名前も弾く:
+    ":" を含む名前 (NTFS の付随データ狙い。ドライブ文字 "C:" も含む)、
+    予約名 (CON / NUL / COM1 等)、末尾のドット・空白、その他の使用禁止文字。
+    これらは展開だけでなく一覧表示・単一項目展開でも不正として扱う
+    (Zip Slip 対策と同じ「受け付けない」方針)。
+    """
     parts = [p for p in filename.replace("\\", "/").split("/") if p not in ("", ".")]
-    if any(p == ".." for p in parts):
-        return []
+    for part in parts:
+        if part == "..":
+            return []
+        if part != part.rstrip(" ."):
+            return []  # 末尾ドット / 空白は Windows で別名に化ける
+        if any(c in _INVALID_NAME_CHARS or ord(c) < 32 for c in part):
+            return []  # ":" (付随データ・ドライブ文字) や * ? " < > | 等
+        if part.split(".")[0].upper() in _RESERVED_NAMES:
+            return []
     return parts
 
 

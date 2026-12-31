@@ -1,5 +1,10 @@
+import logging
 import os
+import time
+
 from PySide6.QtCore import QThread, Signal
+
+logger = logging.getLogger("NextGenFiler.size_worker")
 
 # 実行中のワーカーを保持するレジストリ。親ウィジェットが先に閉じても、
 # 実行中の QThread が破棄されてクラッシュしないよう、finished を
@@ -13,12 +18,12 @@ def retain_worker(worker):
     呼び出し側はシグナル接続を切ってキャンセルを指示したうえで、
     参照を手放す代わりにこれへ渡すこと。親がいる場合は切り離す
     (親の破棄に巻き込まれて実行中スレッドが消えるのを防ぐ)。
+    開始前に呼んでもよい (その場合は開始後に finished で解放される)。
     """
     if worker is None:
         return
     worker.setParent(None)
-    if worker.isFinished():
-        worker.deleteLater()
+    if worker in _LIVE_WORKERS:
         return
     _LIVE_WORKERS.add(worker)
 
@@ -26,11 +31,22 @@ def retain_worker(worker):
         _LIVE_WORKERS.discard(w)
         w.deleteLater()
 
+    # 先に finished へ接続してから終了済みか確認する。逆順だと、
+    # 確認と接続の間に終了したワーカーの finished を取りこぼして
+    # レジストリに永久に残る (TOCTOU)
     worker.finished.connect(_release)
+    if worker.isFinished():
+        _release()
 
 
-def wait_for_retained_workers():
-    """保持中のワーカーをキャンセルして全て終了を待つ (アプリ終了時用)。"""
+def wait_for_retained_workers(timeout_seconds: float = 5.0):
+    """保持中のワーカーをキャンセルして終了を待つ (アプリ終了時用)。
+
+    応答しない共有フォルダ等でワーカーが詰まっていてもアプリが
+    終了できなくならないよう、全体で timeout_seconds 秒を上限に待つ。
+    時間内に終わらなかったワーカーはログに残して終了を優先する。
+    """
+    deadline = time.monotonic() + timeout_seconds
     for worker in list(_LIVE_WORKERS):
         for method_name in ("cancel", "stop"):
             method = getattr(worker, method_name, None)
@@ -41,7 +57,13 @@ def wait_for_retained_workers():
                     pass
                 break
     for worker in list(_LIVE_WORKERS):
-        worker.wait()
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0 or not worker.wait(remaining_ms):
+            logger.warning(
+                "ワーカーが時間内に終了しなかったため、終了を優先します: %r",
+                worker,
+            )
+            continue
         _LIVE_WORKERS.discard(worker)
         worker.deleteLater()
 
@@ -64,6 +86,14 @@ class FolderSizeWorker(QThread):
             for root, dirs, files in os.walk(self.path):
                 if self._cancelled:
                     return
+                # ジャンクション / リンク先の実体は数えない
+                isjunction = getattr(os.path, "isjunction", None)
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if not os.path.islink(os.path.join(root, d))
+                    and not (isjunction and isjunction(os.path.join(root, d)))
+                ]
                 for f in files:
                     fp = os.path.join(root, f)
                     try:

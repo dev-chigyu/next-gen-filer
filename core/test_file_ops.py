@@ -1023,8 +1023,6 @@ class SafetyFixTests(FileOpsTestCase):
         self.assertEqual(sorted(os.listdir(self.dst)), ["a.txt"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ZipSecurityTests(FileOpsTestCase):
@@ -1327,3 +1325,163 @@ class AdsOrderTests(FileOpsTestCase):
         ), mock.patch.object(file_ops.shutil, "copystat", recording_copystat):
             file_ops.copy_item(src, self.dst)
         self.assertEqual(order, ["streams", "copystat"])
+
+
+class V194RegressionTests(FileOpsTestCase):
+    """v1.9.4: 再レビュー指摘 (ワースト5 + 実害) の回帰テスト。"""
+
+    def test_zip_entry_parts_rejects_dangerous_names(self):
+        for bad in (
+            "a.txt:evil:$DATA",  # NTFS 付随データ狙い
+            "C:/evil.txt",        # ドライブ文字
+            "CON.txt", "nul", "COM1", "lpt9.log",  # Windows 予約名
+            "name.", "name ",     # 末尾ドット / 空白
+            "dir/CON/x.txt",
+            "../escape.txt",
+        ):
+            self.assertEqual(file_ops._zip_entry_parts(bad), [], bad)
+        self.assertEqual(file_ops._zip_entry_parts("dir/ok.txt"), ["dir", "ok.txt"])
+        self.assertEqual(file_ops._zip_entry_parts("console.txt"), ["console.txt"])
+
+    def test_extract_skips_dangerous_entry_names(self):
+        import zipfile
+
+        archive = os.path.join(self.root, "evil.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("a.txt:evil", "bad")
+            zf.writestr("CON.txt", "bad")
+            zf.writestr("ok.txt", "good")
+        created = file_ops.extract_zip(archive, self.dst)
+        self.assertEqual(created, [os.path.join(self.dst, "ok.txt")])
+        self.assertEqual(sorted(os.listdir(self.dst)), ["ok.txt"])
+
+    def test_extract_created_empty_when_all_skipped(self):
+        write(os.path.join(self.src, "a.txt"), "new")
+        archive = file_ops.create_zip([os.path.join(self.src, "a.txt")], self.root)
+        write(os.path.join(self.dst, "a.txt"), "old")
+        created = file_ops.extract_zip(archive, self.dst)  # 既定はスキップ
+        self.assertEqual(created, [])
+        self.assertEqual(read(os.path.join(self.dst, "a.txt")), "old")
+
+    def test_extract_dir_overwrite_existing_file(self):
+        import zipfile
+
+        archive = os.path.join(self.root, "d.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("d/", "")
+            zf.writestr("d/x.txt", "x")
+        write(os.path.join(self.dst, "d"), "file")
+        created = file_ops.extract_zip(
+            archive, self.dst, on_conflict=file_ops.ZIP_CONFLICT_OVERWRITE
+        )
+        self.assertEqual(created, [os.path.join(self.dst, "d")])
+        self.assertEqual(read(os.path.join(self.dst, "d", "x.txt")), "x")
+
+    def test_batch_rename_rejects_duplicate_old(self):
+        a = os.path.join(self.src, "a.txt")
+        write(a)
+        with self.assertRaises(file_ops.BatchRenameError):
+            file_ops.batch_rename(
+                [(a, os.path.join(self.src, "b.txt")),
+                 (a, os.path.join(self.src, "c.txt"))]
+            )
+        self.assertTrue(os.path.exists(a))
+
+    def test_is_junction_and_link_like(self):
+        plain = os.path.join(self.src, "plain")
+        os.makedirs(plain)
+        self.assertFalse(file_ops.is_junction(plain))
+        self.assertFalse(file_ops.is_link_like(plain))
+        link = os.path.join(self.src, "link")
+        try:
+            os.symlink(plain, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        self.assertTrue(file_ops.is_link_like(link))
+
+    def test_copy_tree_does_not_follow_dir_link(self):
+        write(os.path.join(self.src, "real", "x.txt"), "x")
+        try:
+            os.symlink(
+                os.path.join(self.src, "real"), os.path.join(self.src, "link")
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        dest = file_ops.copy_item(self.src, self.dst)
+        self.assertTrue(os.path.islink(os.path.join(dest, "link")))
+        self.assertEqual(read(os.path.join(dest, "real", "x.txt")), "x")
+
+    def test_folder_total_size_ignores_dir_link(self):
+        write(os.path.join(self.src, "real", "x.txt"), "12345")
+        try:
+            os.symlink(
+                os.path.join(self.src, "real"), os.path.join(self.src, "link")
+            )
+        except (OSError, NotImplementedError):
+            self.skipTest("シンボリックリンクを作れない環境")
+        self.assertEqual(file_ops.folder_total_size(self.src), 5)
+
+    def test_merge_replaces_readonly_file(self):
+        import stat as stat_module
+
+        write(os.path.join(self.src, "d", "a.txt"), "new")
+        write(os.path.join(self.dst, "d", "a.txt"), "old")
+        os.chmod(
+            os.path.join(self.dst, "d", "a.txt"),
+            stat_module.S_IREAD,
+        )
+        try:
+            file_ops.copy_item(
+                os.path.join(self.src, "d"),
+                self.dst,
+                on_conflict=file_ops.CONFLICT_MERGE,
+            )
+            self.assertEqual(read(os.path.join(self.dst, "d", "a.txt")), "new")
+        finally:
+            os.chmod(
+                os.path.join(self.dst, "d", "a.txt"),
+                stat_module.S_IWRITE | stat_module.S_IREAD,
+            )
+
+    def test_swap_backup_delete_failure_is_reported(self):
+        staged = os.path.join(self.src, "staged.txt")
+        dest = os.path.join(self.dst, "a.txt")
+        write(staged, "new")
+        write(dest, "old")
+        with mock.patch.object(
+            file_ops, "_remove_any", side_effect=OSError("locked")
+        ):
+            with self.assertRaises(OSError) as ctx:
+                file_ops._swap_into_place(staged, dest)
+        # 差し替え自体は完了し、残骸の場所がメッセージに含まれる
+        self.assertEqual(read(dest), "new")
+        self.assertIn(".ngf-stage-", str(ctx.exception))
+
+    def test_swap_restore_failure_reports_backup_path(self):
+        staged = os.path.join(self.src, "staged.txt")
+        dest = os.path.join(self.dst, "a.txt")
+        write(staged, "new")
+        write(dest, "old")
+        real_rename = os.rename
+        calls = {"n": 0}
+
+        def flaky_rename(src_path, dst_path):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_rename(src_path, dst_path)  # dest -> backup
+            raise OSError("cannot rename")
+
+        with mock.patch.object(file_ops.os, "rename", flaky_rename):
+            with self.assertRaises(OSError) as ctx:
+                file_ops._swap_into_place(staged, dest)
+        self.assertIn(".ngf-stage-", str(ctx.exception))
+        # 元のファイルは退避先に残っている
+        leftovers = [
+            n for n in os.listdir(self.dst) if n.startswith(".ngf-stage-")
+        ]
+        self.assertEqual(len(leftovers), 1)
+        self.assertEqual(read(os.path.join(self.dst, leftovers[0])), "old")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -82,12 +82,25 @@ def _log_exception(exc_type, exc_value, exc_tb):
 
 
 def _handle_exception(exc_type, exc_value, exc_tb):
-    """未捕捉例外をログに残し、可能ならダイアログで知らせる (メインスレッド用)。"""
+    """未捕捉例外をログに残し、可能ならダイアログで知らせる。
+
+    QThread.run() 内の未捕捉例外は threading.excepthook ではなく
+    sys.excepthook にワーカースレッド上から来るため、メインスレッド
+    以外から呼ばれたら GUI を直接触らず _ErrorBridge へ委譲する。
+    """
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc_value, exc_tb)
         return
     _log_exception(exc_type, exc_value, exc_tb)
-    _show_error_dialog()
+    if threading.current_thread() is threading.main_thread():
+        _show_error_dialog()
+        return
+    bridge = _error_bridge
+    if bridge is not None:
+        try:
+            bridge.requested.emit()  # QueuedConnection でメインスレッドへ届く
+        except Exception:  # noqa: BLE001 - 通知に失敗してもログは残っている
+            pass
 
 
 def _handle_thread_exception(args):
@@ -137,9 +150,11 @@ def main():
         from ui.main_window import MainWindow
         from version import __version__
     except Exception:
-        # import 失敗もログに残してから終了する (無言終了にしない)
+        # import 失敗もログに残してから終了する (無言終了にしない)。
+        # 再送出すると sys.excepthook でも同じトレースが記録されて
+        # 二重ログになるため、ここで記録して終了コードで終わる
         logger.exception("起動に必要なモジュールの読み込みに失敗しました")
-        raise
+        sys.exit(1)
     logger.info("NextGenFiler v%s starting", __version__)
     _set_app_user_model_id()
     app = QApplication(sys.argv)
@@ -147,6 +162,16 @@ def main():
     app.setApplicationName("NextGenFiler")
     app.setApplicationVersion(__version__)
     _install_error_bridge()
+    # 終了経路 (ウィンドウを閉じる以外も含む) で後片付けが走るようにする。
+    # 保持中ワーカーの待機はタイムアウト付きなので終了を妨げない
+    try:
+        from core.size_worker import wait_for_retained_workers
+        from ui.pane_widget import cleanup_temp_extract_dirs
+
+        app.aboutToQuit.connect(wait_for_retained_workers)
+        app.aboutToQuit.connect(cleanup_temp_extract_dirs)
+    except Exception:  # noqa: BLE001 - 登録に失敗しても起動は続ける
+        logger.exception("終了時の後片付けの登録に失敗しました")
 
     from ui.app_icon import create_app_icon
 

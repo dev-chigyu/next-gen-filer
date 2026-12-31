@@ -384,8 +384,6 @@ class ShredTests(FileUtilsTestCase):
         self.assertTrue(os.path.exists(p))  # 削除されず、同じ名前のまま残る
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class IterationLimitTests(FileUtilsTestCase):
@@ -431,3 +429,7 @@ class DecodeTextBytesTests(unittest.TestCase):
         # UTF-8 でも CP932 でも読めないバイト列は置換文字で開く (例外にしない)
         result = file_utils.decode_text_bytes(b"\x82\x20\xff\xfe\x00abc")
         self.assertIn("abc", result)
+
+
+if __name__ == "__main__":
+    unittest.main()
