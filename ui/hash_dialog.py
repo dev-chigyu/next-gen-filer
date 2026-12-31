@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import file_ops
+from core.size_worker import retain_worker
 
 # 表示名と hashlib のアルゴリズム名 (先頭が既定の SHA-256)
 ALGORITHMS = [
@@ -159,9 +160,8 @@ class HashDialog(QDialog):
         worker.start()
 
     def _stop_worker(self):
-        # UI を待たせない。終了通知 (finished) を受けてから破棄する。
-        # ダイアログが先に閉じても実行中スレッドが破棄されないよう、
-        # 親から切り離してから終了を待たずに手放す
+        # UI を待たせない。ダイアログが先に閉じても実行中スレッドが
+        # 破棄されないよう、終了 (finished) までレジストリで保持する
         worker = self._worker
         self._worker = None
         if worker is None:
@@ -172,11 +172,7 @@ class HashDialog(QDialog):
             except (RuntimeError, TypeError):
                 pass
         worker.cancel()
-        worker.setParent(None)
-        if worker.isRunning():
-            worker.finished.connect(worker.deleteLater)
-        else:
-            worker.deleteLater()
+        retain_worker(worker)
 
     def _cancel_calculation(self):
         if self._worker is not None:

@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
+from core import file_ops
 from core.file_ops import validate_item_name
 
 class BatchRenameDialog(QDialog):
@@ -241,43 +242,31 @@ class BatchRenameDialog(QDialog):
             QMessageBox.information(self, "一括リネーム", "変更されるファイルがありません。")
             return
 
-        # 名前の入れ替え・連鎖 (a→b, b→c) に対応するため、全件を一時名へ退避してから本名にする
-        temp_paths = {}
-        moved = []
+        # 実行は core 側で行う。途中で失敗したら全件を元の名前に戻す
+        # ロールバック付き (名前の入れ替え・連鎖にも対応)
+        pairs = [
+            (old_path, os.path.join(os.path.dirname(old_path), new_name))
+            for old_path, _orig_name, new_name, _err in targets
+        ]
         try:
-            for idx, (old_path, orig_name, new_name, _err) in enumerate(targets):
-                dir_name = os.path.dirname(old_path)
-                temp = os.path.join(dir_name, f".ngf-rename-{os.getpid()}-{idx}.tmp")
-                n = 1
-                while os.path.exists(temp):
-                    temp = os.path.join(dir_name, f".ngf-rename-{os.getpid()}-{idx}-{n}.tmp")
-                    n += 1
-                os.rename(old_path, temp)
-                temp_paths[old_path] = temp
-                moved.append(old_path)
-        except Exception as e:
-            # 退避の途中で失敗したら、退避済みを元の名前に戻す
-            for old_path in moved:
-                try:
-                    os.rename(temp_paths[old_path], old_path)
-                except OSError:
-                    pass
-            QMessageBox.warning(self, "エラー", f"リネームの準備中に失敗しました: {e}")
-            return
-
-        success_count = 0
-        error_messages = []
-        for old_path, orig_name, new_name, _err in targets:
-            temp = temp_paths[old_path]
-            new_path = os.path.join(os.path.dirname(old_path), new_name)
-            try:
-                os.rename(temp, new_path)
-                success_count += 1
-            except Exception as e:
-                error_messages.append(f"{orig_name} ➔ {new_name}: {e} (一時名 {os.path.basename(temp)} のまま残っています)")
-
-        if error_messages:
-            QMessageBox.warning(self, "完了（一部エラー）", f"{success_count}件成功しましたが、エラーが発生しました:\n" + "\n".join(error_messages))
+            renamed = file_ops.batch_rename(pairs)
+        except file_ops.BatchRenameError as exc:
+            if exc.rollback_failures:
+                lines = [
+                    f"{os.path.basename(original)} は元の名前に戻せず、"
+                    f"「{current}」に残っています（{reason}）"
+                    for current, original, reason in exc.rollback_failures[:10]
+                ]
+                if len(exc.rollback_failures) > 10:
+                    lines.append(f"…他 {len(exc.rollback_failures) - 10} 件")
+                QMessageBox.warning(
+                    self, "リネームに失敗しました",
+                    f"{exc}\n\n次の項目は元の名前に戻せませんでした。"
+                    "手作業で名前を戻してください:\n" + "\n".join(lines))
+            else:
+                QMessageBox.warning(
+                    self, "リネームに失敗しました",
+                    f"{exc}\n\nすべての項目を元の名前に戻しました。")
             return  # エラー時はダイアログを閉じず、状況を確認できるようにする
-        QMessageBox.information(self, "成功", f"{success_count}件のファイルを正常に一括リネームしました！")
-        self.accept()
+        QMessageBox.information(
+            self, "成功", f"{len(renamed)}件のファイルを正常に一括リネームしました！")

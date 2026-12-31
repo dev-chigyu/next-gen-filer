@@ -1221,3 +1221,109 @@ class ZipSecurityTests(FileOpsTestCase):
         written = file_ops._copy_zip_entry(io.BytesIO(b"12345"), out, 5, None)
         self.assertEqual(written, 5)
         self.assertEqual(out.getvalue(), b"12345")
+
+
+class BatchRenameTests(FileOpsTestCase):
+    """一括リネームのロールバック (v1.9.3)。"""
+
+    def _make_files(self, names):
+        paths = []
+        for name in names:
+            path = os.path.join(self.src, name)
+            write(path, name)
+            paths.append(path)
+        return paths
+
+    def test_batch_rename_success_and_swap(self):
+        a, b = self._make_files(["a.txt", "b.txt"])
+        result = file_ops.batch_rename([(a, b), (b, a)])  # 名前の入れ替え
+        self.assertEqual(len(result), 2)
+        self.assertEqual(read(a), "b.txt")
+        self.assertEqual(read(b), "a.txt")
+        self.assertEqual(sorted(os.listdir(self.src)), ["a.txt", "b.txt"])
+
+    def test_batch_rename_phase1_failure_rolls_back(self):
+        paths = self._make_files(["a.txt", "b.txt", "c.txt"])
+        pairs = [(p, os.path.join(self.src, "new-" + os.path.basename(p))) for p in paths]
+        calls = {"n": 0}
+
+        def flaky_rename(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:  # フェーズ1の2件目で失敗
+                raise OSError("locked")
+            return os.rename(src, dst)
+
+        with self.assertRaises(file_ops.BatchRenameError) as ctx:
+            file_ops.batch_rename(pairs, rename_func=flaky_rename)
+        self.assertEqual(ctx.exception.rollback_failures, [])
+        self.assertEqual(sorted(os.listdir(self.src)), ["a.txt", "b.txt", "c.txt"])
+        for p in paths:
+            self.assertEqual(read(p), os.path.basename(p))
+
+    def test_batch_rename_phase2_failure_rolls_back_all(self):
+        # 入れ替え (a->b, b->a) のフェーズ2で失敗しても全件元に戻ること
+        a, b, c = self._make_files(["a.txt", "b.txt", "c.txt"])
+        pairs = [(a, b), (b, a), (c, os.path.join(self.src, "d.txt"))]
+        calls = {"n": 0}
+
+        def flaky_rename(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 5:  # フェーズ1=3回、フェーズ2の2件目で失敗
+                raise OSError("locked")
+            return os.rename(src, dst)
+
+        with self.assertRaises(file_ops.BatchRenameError) as ctx:
+            file_ops.batch_rename(pairs, rename_func=flaky_rename)
+        self.assertEqual(ctx.exception.rollback_failures, [])
+        self.assertEqual(sorted(os.listdir(self.src)), ["a.txt", "b.txt", "c.txt"])
+        self.assertEqual(read(a), "a.txt")
+        self.assertEqual(read(b), "b.txt")
+        self.assertEqual(read(c), "c.txt")
+
+    def test_batch_rename_rollback_failure_is_reported(self):
+        paths = self._make_files(["a.txt", "b.txt"])
+        pairs = [(p, os.path.join(self.src, "new-" + os.path.basename(p))) for p in paths]
+        calls = {"n": 0}
+
+        def flaky_rename(src, dst):
+            calls["n"] += 1
+            if calls["n"] in (3, 4):  # フェーズ2の1件目と、そのロールバックで失敗
+                raise OSError("locked")
+            return os.rename(src, dst)
+
+        with self.assertRaises(file_ops.BatchRenameError) as ctx:
+            file_ops.batch_rename(pairs, rename_func=flaky_rename)
+        failures = ctx.exception.rollback_failures
+        self.assertEqual(len(failures), 1)
+        current, original, _reason = failures[0]
+        self.assertEqual(original, paths[0])
+        self.assertTrue(os.path.exists(current))  # 一時名のまま残っている場所が分かる
+        self.assertEqual(read(paths[1]), "b.txt")  # 他は元に戻っている
+
+    def test_batch_rename_refuses_existing_target(self):
+        a, b = self._make_files(["a.txt", "b.txt"])
+        with self.assertRaises(file_ops.BatchRenameError):
+            file_ops.batch_rename([(a, b)])  # b は退避対象でない既存ファイル
+        self.assertEqual(read(a), "a.txt")
+        self.assertEqual(read(b), "b.txt")
+
+
+class AdsOrderTests(FileOpsTestCase):
+    def test_named_streams_copied_before_copystat(self):
+        # 読み取り専用ファイルでも付随データコピーが失敗しないよう、
+        # copystat (属性移行) より先に付随データをコピーすること
+        src = os.path.join(self.src, "a.txt")
+        write(src, "body")
+        order = []
+        real_copystat = file_ops.shutil.copystat
+
+        def recording_copystat(s, d):
+            order.append("copystat")
+            return real_copystat(s, d)
+
+        with mock.patch.object(
+            file_ops, "_copy_named_streams",
+            side_effect=lambda s, d: order.append("streams"),
+        ), mock.patch.object(file_ops.shutil, "copystat", recording_copystat):
+            file_ops.copy_item(src, self.dst)
+        self.assertEqual(order, ["streams", "copystat"])

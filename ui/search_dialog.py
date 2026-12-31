@@ -3,6 +3,7 @@ import os
 import subprocess
 from datetime import datetime
 from PySide6.QtCore import QDir, QThread, Signal, Qt
+from core.size_worker import retain_worker
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLineEdit, 
     QPushButton, QTableWidget, QTableWidgetItem, QLabel
@@ -138,10 +139,8 @@ class SearchDialog(QDialog):
         except (RuntimeError, TypeError):
             pass
         worker.stop()
-        if worker.isRunning():
-            worker.finished.connect(worker.deleteLater)
-        else:
-            worker.deleteLater()
+        # 参照を手放しても実行中スレッドが破棄されないよう保持する
+        retain_worker(worker)
 
     def reject(self):
         # Esc では closeEvent が呼ばれないため、ここでも後片付けする

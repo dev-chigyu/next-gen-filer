@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import weakref
 
 from PySide6.QtCore import (
     QByteArray,
@@ -59,7 +60,7 @@ except ImportError:
     from PySide6.QtWidgets import QFileSystemModel
 
 from core import file_ops
-from core.size_worker import FolderSizeWorker
+from core.size_worker import FolderSizeWorker, retain_worker
 from ui.batch_rename_dialog import BatchRenameDialog
 from ui.hash_dialog import HashDialog
 from ui.quick_look_dialog import QuickLookDialog
@@ -124,24 +125,42 @@ SEARCH_INPUT_STYLE = """
 
 STATUS_STYLE = "color: #aaa; padding: 4px; font-size: 12px;"
 
-# 実行中の FolderSizeWorker を保持する (スレッド実行中に破棄されないように)
-_LIVE_SIZE_WORKERS: list = []
-
-
 def start_folder_size_worker(path: str, callback):
-    """フォルダの合計サイズを別スレッドで数え、callback(path, size) で返す。"""
+    """フォルダの合計サイズを別スレッドで数え、callback(path, size) で返す。
+
+    ワーカーは終了までレジストリで保持する。callback が束縛メソッドの
+    場合は弱参照にし、呼び出し先 (プロパティダイアログ等) が先に
+    閉じていたら結果を捨てる (破棄済みウィジェットへの書き込み防止)。
+    """
     worker = FolderSizeWorker(path)
-    _LIVE_SIZE_WORKERS.append(worker)
+    try:
+        weak_callback = weakref.WeakMethod(callback)
+    except TypeError:
+        weak_callback = None
 
     def _done(done_path, size):
-        if worker in _LIVE_SIZE_WORKERS:
-            _LIVE_SIZE_WORKERS.remove(worker)
-        worker.deleteLater()
-        callback(done_path, size)
+        if weak_callback is not None:
+            target = weak_callback()
+            if target is not None:
+                target(done_path, size)
+        else:
+            callback(done_path, size)
 
-    worker.finished.connect(_done)
+    worker.size_calculated.connect(_done)
+    retain_worker(worker)  # 開始前に保持し、即終了しても取りこぼさない
     worker.start()
     return worker
+
+
+# ZIP 内ファイルを開くために作った一時フォルダ (アプリ終了時に掃除する)
+_TEMP_EXTRACT_DIRS: list = []
+
+
+def cleanup_temp_extract_dirs():
+    """ZIP 内ファイルの一時展開フォルダを削除する (失敗しても続ける)。"""
+    while _TEMP_EXTRACT_DIRS:
+        path = _TEMP_EXTRACT_DIRS.pop()
+        shutil.rmtree(path, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------
@@ -1856,10 +1875,8 @@ class PaneWidget(QWidget):
             except (RuntimeError, TypeError):
                 pass
         worker.cancel()
-        if worker.isRunning():
-            worker.finished.connect(worker.deleteLater)
-        else:
-            worker.deleteLater()
+        # 参照を手放しても実行中スレッドが破棄されないよう保持する
+        retain_worker(worker)
 
     def _on_folder_search_entered(self):
         keyword = self.folder_search_input.text().strip()
@@ -1965,8 +1982,29 @@ class PaneWidget(QWidget):
         tab.navigate(archive_virtual_path(archive))
         self._sync_after_navigation(tab)
 
+    # ZIP 内から開くときに実行確認を出す拡張子 (プログラムとして動くもの)
+    _EXECUTABLE_SUFFIXES = (
+        ".exe", ".bat", ".cmd", ".ps1", ".lnk", ".scr", ".msi",
+        ".com", ".vbs", ".js", ".jse", ".wsf", ".hta", ".jar",
+    )
+
     def _open_archive_entry(self, archive: str, inner: str):
         """アーカイブ内のファイルを1つだけ展開して、関連付けられたアプリで開く。"""
+        if inner.lower().endswith(self._EXECUTABLE_SUFFIXES):
+            # 信頼できない ZIP 内のプログラムを無確認で実行しない
+            reply = QMessageBox.question(
+                self,
+                "プログラムを実行しますか？",
+                f"「{os.path.basename(inner)}」はプログラムとして実行される"
+                "ファイルです。\n"
+                "出どころが確かな ZIP でない場合は、実行しないでください。\n"
+                "このまま開きますか？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                self.set_status("開くのを中止しました")
+                return
         allow_oversize = False
         try:
             assessment = file_ops.evaluate_zip_entry(
@@ -1993,9 +2031,12 @@ class PaneWidget(QWidget):
                 if dialog.remember_requested:
                     remember_zip_warning(archive, inner)
                 allow_oversize = True
+        # 一時フォルダを自分で作って記録し、アプリ終了時に掃除できるようにする
+        temp_dir = tempfile.mkdtemp(prefix="nextgenfiler-zip-")
+        _TEMP_EXTRACT_DIRS.append(temp_dir)
         try:
             extracted = file_ops.extract_zip_entry(
-                archive, inner, allow_oversize=allow_oversize
+                archive, inner, dest_dir=temp_dir, allow_oversize=allow_oversize
             )
         except Exception as exc:  # noqa: BLE001
             self._warn(f"ファイルを開けませんでした:\n{exc}")
@@ -2065,14 +2106,18 @@ class PaneWidget(QWidget):
                 "VS Code をインストールし、PATH に追加してください。"
             )
             return
+        # code の実体は通常 bin\\code.cmd で、バッチファイルは直接起動できない。
+        # cmd /c 経由だとパス中の & 等がコマンドとして解釈されうるため使わず、
+        # 実体の Code.exe だけを起動する。見つからなければ警告して開かない
+        exe = os.path.join(os.path.dirname(os.path.dirname(code)), "Code.exe")
+        if not os.path.isfile(exe):
+            self._warn(
+                "VS Code の実行ファイル (Code.exe) が見つかりませんでした。\n"
+                "VS Code を通常の方法でインストールしてください。"
+            )
+            return
         try:
-            # code の実体は通常 bin\\code.cmd で、バッチファイルは直接起動できない。
-            # 実体の Code.exe があればそちらを起動し、無ければ cmd 経由で起動する
-            exe = os.path.join(os.path.dirname(os.path.dirname(code)), "Code.exe")
-            if os.path.isfile(exe):
-                subprocess.Popen([exe, native(path)])
-            else:
-                subprocess.Popen(["cmd", "/c", code, native(path)])
+            subprocess.Popen([exe, native(path)])
         except OSError as exc:
             self._warn(f"VS Code を開けませんでした:\n{exc}")
 

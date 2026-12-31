@@ -15,7 +15,8 @@ from version import __version__
 from ui.app_icon import create_app_icon
 from ui.disk_analyzer import get_drive_space_info
 from ui.file_tools_dialog import FileToolsDialog
-from ui.pane_widget import PaneWidget
+from core.size_worker import wait_for_retained_workers
+from ui.pane_widget import PaneWidget, cleanup_temp_extract_dirs
 from ui.sftp_connect_dialog import SFTPConnectDialog
 from ui.tree_sidebar import TreeSidebar
 
@@ -70,8 +71,12 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Yes:
                 event.ignore()
                 return
-            self.left_pane.cancel_workers_and_wait()
-            self.right_pane.cancel_workers_and_wait()
+        # 検索・サイズ計算などの保持中ワーカーもキャンセルして終了を待ち、
+        # 実行中スレッドを残したままプロセスを終わらせない
+        self.left_pane.cancel_workers_and_wait()
+        self.right_pane.cancel_workers_and_wait()
+        wait_for_retained_workers()
+        cleanup_temp_extract_dirs()
         settings = self._settings()
         settings.setValue("window/geometry", self.saveGeometry())
         if not self._single_pane:

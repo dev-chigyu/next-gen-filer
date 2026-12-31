@@ -178,6 +178,105 @@ def create_text_file(dest_dir: str, name: str = "新しいテキストファイ�
     return path
 
 
+class BatchRenameError(Exception):
+    """一括リネームが途中で失敗した (ロールバックを試みた後の状態を持つ)。
+
+    rollback_failures は元の名前に戻し切れなかった項目の一覧で、
+    (現在のパス, 元のパス, 理由) のタプル。空なら全項目が元に戻っている。
+    """
+
+    def __init__(self, message: str, rollback_failures: Optional[list] = None):
+        super().__init__(message)
+        self.rollback_failures = rollback_failures or []
+
+
+def batch_rename(pairs: list, rename_func=None) -> list:
+    """(旧パス, 新パス) のリストを一括リネームし、成功した (旧, 新) を返す。
+
+    名前の入れ替え・連鎖 (a→b, b→c) に対応するため、全件を一時名へ
+    退避してから本名にする。途中で1件でも失敗したら、リネーム済みの
+    項目も一時名のままの項目も、すべて元の名前に戻すロールバックを行う。
+    戻し切れなかった項目がある場合は BatchRenameError.rollback_failures に
+    (現在のパス, 元のパス, 理由) を入れて送出する。
+
+    旧パスと新パスが同じ項目は無視する。検証 (名前の妥当性・重複・
+    既存項目との衝突) は呼び出し側で行う前提だが、既存項目を黙って
+    上書きしないよう、退避対象でない既存パスへのリネームはここでも弾く。
+    rename_func はテスト用の差し替え口 (既定は os.rename)。
+    """
+    rename = rename_func or os.rename
+    targets = [(old, new) for old, new in pairs if old != new]
+    if not targets:
+        return []
+
+    sources = {os.path.normcase(os.path.abspath(old)) for old, _new in targets}
+    seen_targets = set()
+    for old, new in targets:
+        _require_exists(old)
+        key = os.path.normcase(os.path.abspath(new))
+        if key in seen_targets:
+            raise BatchRenameError(f"変更後の名前が重複しています: {new}")
+        seen_targets.add(key)
+        if os.path.lexists(new) and key not in sources:
+            raise BatchRenameError(f"同じ名前の項目が既にあります: {new}")
+
+    # フェーズ1: 全件を一時名へ退避する
+    temp_paths = {}  # 旧パス -> 一時パス
+    current = {}     # 旧パス -> 現在のパス (退避済みは一時パス、本名化後は新パス)
+    try:
+        for idx, (old, _new) in enumerate(targets):
+            dir_name = os.path.dirname(os.path.abspath(old))
+            temp = os.path.join(dir_name, f".ngf-rename-{os.getpid()}-{idx}.tmp")
+            n = 1
+            while os.path.lexists(temp):
+                temp = os.path.join(
+                    dir_name, f".ngf-rename-{os.getpid()}-{idx}-{n}.tmp"
+                )
+                n += 1
+            rename(old, temp)
+            temp_paths[old] = temp
+            current[old] = temp
+        # フェーズ2: 一時名から本名へ
+        for old, new in targets:
+            rename(temp_paths[old], new)
+            current[old] = new
+    except Exception as exc:
+        failures = _rollback_batch_rename(targets, temp_paths, current, rename)
+        raise BatchRenameError(
+            f"一括リネームに失敗しました: {exc}", rollback_failures=failures
+        ) from exc
+    return targets
+
+
+def _rollback_batch_rename(targets: list, temp_paths: dict, current: dict, rename) -> list:
+    """batch_rename の失敗時に全項目を元の名前へ戻す。
+
+    本名化済みの項目はまず自分の一時名へ戻してから旧パスへ戻す
+    (本名が別の項目の旧パスと重なっている入れ替え・連鎖でも衝突しない)。
+    戻せなかった項目は (現在のパス, 元のパス, 理由) のリストで返す。
+    """
+    failures = []
+    # 1) 本名化済み -> 一時名 (一時パスはフェーズ2で空いている)
+    for old, new in targets:
+        if current.get(old) == new:
+            try:
+                rename(new, temp_paths[old])
+                current[old] = temp_paths[old]
+            except OSError as exc:
+                failures.append((new, old, str(exc)))
+    # 2) 一時名 -> 旧パス
+    for old, _new in targets:
+        cur = current.get(old)
+        if cur is None or cur == old:
+            continue  # 未退避 (元のまま) か、1) で戻せなかった項目
+        try:
+            rename(cur, old)
+            current[old] = old
+        except OSError as exc:
+            failures.append((cur, old, str(exc)))
+    return failures
+
+
 # ----------------------------------------------------------------------
 # チャンクコピー (進捗・キャンセル対応)
 # ----------------------------------------------------------------------
@@ -243,7 +342,9 @@ def list_named_streams(path: str) -> list:
             ("cStreamName", wintypes.WCHAR * 296),  # MAX_PATH + 36
         ]
 
-    kernel32 = ctypes.windll.kernel32
+    # use_last_error=True で読み込まないと ctypes.get_last_error() が
+    # FindFirstStreamW の実際のエラーコードを返さない
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.FindFirstStreamW.restype = wintypes.HANDLE
     kernel32.FindFirstStreamW.argtypes = [
         wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_FindStreamData), wintypes.DWORD,
@@ -390,8 +491,11 @@ def _copy_file_chunked(
                     progress(done_offset + done, total)
             out.flush()
             os.fsync(out.fileno())
-        shutil.copystat(src, tmp_path)
+        # 付随データを先にコピーする。copystat を先にすると、読み取り専用の
+        # 元ファイルでは属性が移った時点で一時ファイルが書き込み不可になり、
+        # 付随データのコピーが PermissionError で失敗してしまう
         _copy_named_streams(src, tmp_path)
+        shutil.copystat(src, tmp_path)
         os.replace(tmp_path, dest)
     except BaseException:
         _remove_quietly(tmp_path)
