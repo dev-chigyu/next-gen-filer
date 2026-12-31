@@ -127,6 +127,39 @@ def _make_callback(progress: Optional[ProgressCallback], is_cancelled: Optional[
     return callback
 
 
+# keyboard-interactive のプロンプト判定用
+_PASSWORD_PROMPT_WORDS = ("password", "パスワード", "passphrase", "パスフレーズ")
+_NON_PASSWORD_PROMPT_WORDS = (
+    "verification", "one-time", "otp", "token", "code", "認証コード",
+    "ワンタイム", "確認コード", "second factor", "2fa", "totp",
+)
+
+
+def keyboard_interactive_responses(prompts, password: Optional[str]) -> list:
+    """keyboard-interactive の各プロンプトへの応答を決める。
+
+    サーバーが送ってくる全プロンプトに無条件でパスワードを返すと、
+    2要素認証コード等の別プロンプトにもパスワードを漏らしてしまう。
+    パスワードらしいプロンプトにだけパスワードを返し、それ以外は空文字。
+    プロンプトが1つだけの場合は、NAS 等の単純なパスワード要求とみなす
+    (ただし認証コードらしい文言の場合は返さない)。
+    prompts は paramiko 形式の [(プロンプト文, エコーするか), ...]。
+    """
+    prompts = list(prompts or [])
+    responses = []
+    for prompt in prompts:
+        text = str(prompt[0] if isinstance(prompt, (tuple, list)) else prompt).casefold()
+        if any(word in text for word in _NON_PASSWORD_PROMPT_WORDS):
+            responses.append("")
+        elif any(word in text for word in _PASSWORD_PROMPT_WORDS):
+            responses.append(password or "")
+        elif len(prompts) == 1:
+            responses.append(password or "")
+        else:
+            responses.append("")
+    return responses
+
+
 def _remove_quietly(path: str) -> None:
     try:
         os.remove(path)
@@ -280,7 +313,10 @@ class SFTPManager:
             # NAS などパスワードを keyboard-interactive でしか受け付けないサーバー向け
             if "keyboard-interactive" not in (getattr(exc, "allowed_types", None) or []):
                 raise
-            transport.auth_interactive(username, lambda title, instructions, prompts: [password for _ in prompts])
+            transport.auth_interactive(
+                username,
+                lambda title, instructions, prompts: keyboard_interactive_responses(prompts, password),
+            )
 
     @staticmethod
     def _load_private_key(path: str, passphrase: Optional[str]):

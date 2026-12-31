@@ -10,7 +10,11 @@ from PySide6.QtWidgets import (
 )
 
 class SearchWorker(QThread):
-    found_file = Signal(str, str, str) # パス, サイズ, 更新日時
+    # 見つけた項目のリスト [(パス, サイズ, 更新日時), ...]。1件ごとに
+    # 送ると数千件で UI が固まるため、まとめて送る
+    found_file = Signal(object)
+
+    BATCH_SIZE = 50
 
     def __init__(self, root_dir, keyword):
         super().__init__()
@@ -19,6 +23,7 @@ class SearchWorker(QThread):
         self.is_running = True
 
     def run(self):
+        batch = []
         try:
             for current_root, dirs, files in os.walk(self.root_dir):
                 if not self.is_running:
@@ -32,9 +37,14 @@ class SearchWorker(QThread):
                             stat = os.stat(full_path)
                             size_str = f"{stat.st_size / 1024:.1f} KB"
                             date_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
-                            self.found_file.emit(full_path, size_str, date_str)
+                            batch.append((full_path, size_str, date_str))
+                            if len(batch) >= self.BATCH_SIZE:
+                                self.found_file.emit(batch)
+                                batch = []
                         except Exception:
                             pass
+            if batch and self.is_running:
+                self.found_file.emit(batch)
         except Exception:
             logging.getLogger("NextGenFiler").exception(
                 "ファイル検索中にエラーが発生しました: %s", self.root_dir
@@ -93,7 +103,7 @@ class SearchDialog(QDialog):
         self.status_label.setText("検索中...")
 
         self.worker = SearchWorker(self.search_root, keyword)
-        self.worker.found_file.connect(self.add_result_row)
+        self.worker.found_file.connect(self.add_result_rows)
         self.worker.finished.connect(self._on_worker_finished)
         self.worker.start()
 
@@ -105,12 +115,19 @@ class SearchDialog(QDialog):
         if worker is not None:
             worker.deleteLater()
 
-    def add_result_row(self, path, size, date):
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        self.table.setItem(row, 0, QTableWidgetItem(path))
-        self.table.setItem(row, 1, QTableWidgetItem(size))
-        self.table.setItem(row, 2, QTableWidgetItem(date))
+    def add_result_rows(self, batch):
+        if self.sender() is not self.worker:
+            return  # 中止した古い検索の結果は混ぜない
+        self.table.setUpdatesEnabled(False)
+        try:
+            for path, size, date in batch:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                self.table.setItem(row, 0, QTableWidgetItem(path))
+                self.table.setItem(row, 1, QTableWidgetItem(size))
+                self.table.setItem(row, 2, QTableWidgetItem(date))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def open_file_location(self):
         row = self.table.currentRow()

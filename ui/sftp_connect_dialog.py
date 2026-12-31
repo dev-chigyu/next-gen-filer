@@ -187,11 +187,13 @@ class SFTPConnectDialog(QDialog):
         ) or "  (なし)"
         reply = QMessageBox.warning(
             self, "サーバーの鍵が変わっています",
-            "サーバーの鍵が、以前に確認したものと異なります。\n"
-            "サーバーの入れ替え、または中間者攻撃の可能性があります。\n\n"
+            "⚠️ サーバーの鍵が、以前に確認したものと異なります。\n"
+            "サーバーの入れ替え、または中間者攻撃（なりすまし）の可能性があります。\n"
+            "サーバーを入れ替えた心当たりがない場合は、絶対に接続しないでください。\n\n"
             f"保存済み:\n{stored}\n\n"
             f"今回提示された鍵:\n  {info.key_type}: {info.fingerprint}\n\n"
-            "新しい鍵を信頼し直して接続しますか？",
+            "保存済みの古い鍵を削除し、新しい鍵を信頼し直して接続しますか？\n"
+            "（フィンガープリントがサーバー管理者の提示と一致することを確認してから「はい」を選んでください）",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         return reply == QMessageBox.Yes

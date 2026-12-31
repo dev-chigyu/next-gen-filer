@@ -331,12 +331,37 @@ def _check_cancelled(is_cancelled: Optional[CancelCallback]) -> None:
         raise OperationCancelled("キャンセルされました")
 
 
-def _on_rmtree_error(func, path, _exc_info) -> None:
-    """rmtree のエラーハンドラ: 読み取り専用属性を外して再試行する (主に Windows)。"""
+def _make_writable(path: str) -> None:
+    """既存の権限を保ったまま、書き込みビットだけを足す。
+
+    os.chmod(path, S_IWRITE | S_IREAD) のようにモードを丸ごと置き換えると、
+    Linux ではディレクトリの実行権限まで外れてしまい、中身を消せなくなる。
+    ディレクトリの場合は中身を消すのに必要な実行ビットも足す (外しはしない)。
+    """
     try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        mode = stat.S_IMODE(os.stat(path).st_mode)
     except OSError:
-        pass
+        return
+    new_mode = mode | stat.S_IWUSR
+    if os.path.isdir(path) and not os.path.islink(path):
+        new_mode |= stat.S_IXUSR
+    if new_mode != mode:
+        try:
+            os.chmod(path, new_mode)
+        except OSError:
+            pass
+
+
+def _on_rmtree_error(func, path, _exc_info) -> None:
+    """rmtree のエラーハンドラ: 読み取り専用属性を外して再試行する (主に Windows)。
+
+    Linux では親フォルダが読み取り専用だと中のファイルを消せないため、
+    対象だけでなく親フォルダも書き込み可能にする。
+    """
+    _make_writable(path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        _make_writable(parent)
     func(path)
 
 
@@ -353,7 +378,10 @@ def _remove_file(path: str) -> None:
     try:
         os.remove(path)
     except PermissionError:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        _make_writable(path)
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            _make_writable(parent)
         os.remove(path)
 
 
@@ -585,10 +613,7 @@ def _copy_file_chunked(
             # 既存の宛先が読み取り専用だと Windows の os.replace が
             # PermissionError になるため、先に書き込み可能にしておく
             # (フォルダ統合で読み取り専用ファイルを置き換える場合)
-            try:
-                os.chmod(dest, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
+            _make_writable(dest)
         os.replace(tmp_path, dest)
     except BaseException:
         _remove_quietly(tmp_path)
@@ -921,8 +946,20 @@ def create_zip(
         first = _name_of(paths[0])
         stem = os.path.splitext(first)[0] if len(paths) == 1 and os.path.isfile(paths[0]) else first
         archive_name = f"{stem or 'archive'}.zip"
-    elif not archive_name.lower().endswith(".zip"):
-        archive_name += ".zip"
+    else:
+        # 作成先フォルダの外を指す名前 (絶対パス・..・区切り文字入り) は受け付けない
+        if (
+            not archive_name.strip()
+            or archive_name.strip() in (".", "..")
+            or "/" in archive_name
+            or "\\" in archive_name
+            or ":" in archive_name
+            or "\x00" in archive_name
+        ):
+            raise ValueError(f"ZIP ファイル名が不正です: {archive_name!r}")
+        archive_name = archive_name.strip()
+        if not archive_name.lower().endswith(".zip"):
+            archive_name += ".zip"
     dest = unique_path(os.path.join(dest_dir, archive_name))
 
     entries = []  # (実パス, ZIP 内の名前)
@@ -957,8 +994,12 @@ def create_zip(
                 pass
 
     done = 0
+    # 一時ファイルへ書いて完成してから本来の名前へ差し替える。
+    # 途中で異常終了しても、宛先に壊れた ZIP が残らない
+    fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".ngf-", suffix=".tmp")
+    os.close(fd)
     try:
-        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for full, arcname in entries:
                 _check_cancelled(is_cancelled)
                 zf.write(full, arcname)
@@ -968,8 +1009,11 @@ def create_zip(
                     pass
                 if progress is not None:
                     progress(done, total)
+        # 書き込み中に同名ファイルが出来ていたら別名にする (上書きしない)
+        dest = unique_path(dest)
+        os.replace(tmp_path, dest)
     except BaseException:
-        _remove_quietly(dest)
+        _remove_quietly(tmp_path)
         raise
     if progress is not None and total == 0:
         progress(0, 0)

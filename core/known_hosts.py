@@ -3,8 +3,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import logging
 import os
 import tempfile
+import threading
+
+logger = logging.getLogger("NextGenFiler")
 
 STATUS_KNOWN = "known"  # 保存済みの鍵と一致した
 STATUS_UNKNOWN = "unknown"  # このホストの鍵はまだ保存されていない（初めての接続）
@@ -13,6 +17,8 @@ STATUS_CHANGED = "changed"  # 保存済みの鍵と違う（サーバーの入�
 
 def host_label(host: str, port: int) -> str:
     host = host.strip().lower()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]  # IPv6 の "[::1]" 入力で "[[::1]]:22" にならないように
     return host if port == 22 else f"[{host}]:{port}"
 
 
@@ -23,11 +29,16 @@ def fingerprint(key_blob: bytes) -> str:
 
 
 class KnownHosts:
+    # 同じプロセス内での同時更新 (読み込み→保存の競合) で記録が
+    # 消えないよう、更新はロックで直列化する。保存自体は一時ファイル
+    # 経由のアトミック置換なので、途中終了でもファイルは壊れない
+    _lock = threading.Lock()
+
     def __init__(self, path: str):
         self.path = path
 
     def _load(self) -> list:
-        """[(ホスト表記, 鍵の種類, 鍵のバイト列), ...]。壊れた行は無視する。"""
+        """[(ホスト表記, 鍵の種類, 鍵のバイト列), ...]。壊れた行はログに残して無視する。"""
         try:
             with open(self.path, encoding="utf-8") as f:
                 lines = f.read().splitlines()
@@ -41,10 +52,12 @@ class KnownHosts:
                 continue
             parts = line.split()
             if len(parts) < 3:
+                logger.warning("known_hosts の壊れた行を無視しました: %s", line)
                 continue
             try:
                 blob = base64.b64decode(parts[2], validate=True)
             except (ValueError, binascii.Error):
+                logger.warning("known_hosts の壊れた行を無視しました: %s", line)
                 continue
             entries.append((parts[0], parts[1], blob))
         return entries
@@ -90,13 +103,15 @@ class KnownHosts:
         if not key_type or any(c.isspace() for c in key_type):
             raise ValueError("鍵の種類が不正です")
         label = host_label(host, port)
-        entries = [e for e in self._load() if not (e[0] == label and e[1] == key_type)]
-        entries.append((label, key_type, key_blob))
-        self._save(entries)
+        with self._lock:
+            entries = [e for e in self._load() if not (e[0] == label and e[1] == key_type)]
+            entries.append((label, key_type, key_blob))
+            self._save(entries)
 
     def remove(self, host: str, port: int) -> None:
         label = host_label(host, port)
-        entries = self._load()
-        remaining = [e for e in entries if e[0] != label]
-        if len(remaining) != len(entries):
-            self._save(remaining)
+        with self._lock:
+            entries = self._load()
+            remaining = [e for e in entries if e[0] != label]
+            if len(remaining) != len(entries):
+                self._save(remaining)

@@ -1040,13 +1040,29 @@ class FileTab(QWidget):
 # ----------------------------------------------------------------------
 # バックグラウンドでのファイル操作
 # ----------------------------------------------------------------------
+def _has_hidden_attribute(path: str) -> bool:
+    """Windows の隠し属性 (FILE_ATTRIBUTE_HIDDEN) が付いているか。非 Windows では False。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(path)
+    except Exception:  # noqa: BLE001 - 判定できなければ隠し扱いしない
+        return False
+    return attrs != 0xFFFFFFFF and bool(attrs & 0x2)  # FILE_ATTRIBUTE_HIDDEN
+
+
 class FolderSearchWorker(QThread):
     """現在のフォルダ以下を再帰的にファイル名検索する (UI を固めないため別スレッド)。"""
 
-    found = Signal(str, bool, int, float)  # パス, フォルダか, サイズ, 更新日時
+    # 見つけた項目のリスト [(パス, フォルダか, サイズ, 更新日時), ...]。
+    # 1件ごとに送ると数千件で UI が固まるため、まとめて送る
+    found = Signal(object)
     done = Signal(int, bool)  # 件数, 上限で打ち切ったか
 
     MAX_RESULTS = 10000
+    BATCH_SIZE = 50
 
     def __init__(self, root_dir: str, keyword: str, show_hidden: bool, parent=None):
         super().__init__(parent)
@@ -1061,12 +1077,17 @@ class FolderSearchWorker(QThread):
     def run(self):
         count = 0
         truncated = False
+        batch = []
         try:
             for current_root, dirs, files in os.walk(self._root_dir):
                 if self._cancelled:
                     break
                 if not self._show_hidden:
-                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    dirs[:] = [
+                        d for d in dirs
+                        if not d.startswith(".")
+                        and not _has_hidden_attribute(os.path.join(current_root, d))
+                    ]
                 for name in dirs + files:
                     if self._cancelled:
                         break
@@ -1075,13 +1096,18 @@ class FolderSearchWorker(QThread):
                     if self._keyword not in name.casefold():
                         continue
                     path = os.path.join(current_root, name)
+                    if not self._show_hidden and _has_hidden_attribute(path):
+                        continue
                     try:
                         stat = os.stat(path)
                     except OSError:
                         continue
                     is_dir = os.path.isdir(path)
-                    self.found.emit(path, is_dir, stat.st_size, stat.st_mtime)
+                    batch.append((path, is_dir, stat.st_size, stat.st_mtime))
                     count += 1
+                    if len(batch) >= self.BATCH_SIZE:
+                        self.found.emit(batch)
+                        batch = []
                     if count >= self.MAX_RESULTS:
                         truncated = True
                         break
@@ -1089,6 +1115,8 @@ class FolderSearchWorker(QThread):
                     break
         except Exception:  # noqa: BLE001 - 検索中のエラーで落とさない
             pass
+        if batch and not self._cancelled:
+            self.found.emit(batch)
         if not self._cancelled:
             self.done.emit(count, truncated)
 
@@ -1912,12 +1940,13 @@ class PaneWidget(QWidget):
         worker.start()
         tab.view.setFocus()
 
-    def _on_folder_search_found(self, path, is_dir, size, modified):
+    def _on_folder_search_found(self, batch):
         if self.sender() is not self._folder_search_worker:
             return  # 中止した古い検索の結果は混ぜない
         tab = self._folder_search_tab
         if tab is not None and self.tab_widget.indexOf(tab) >= 0:
-            tab.add_search_result(path, is_dir, size, modified)
+            for path, is_dir, size, modified in batch:
+                tab.add_search_result(path, is_dir, size, modified)
 
     def _on_folder_search_done(self, count, truncated):
         if self.sender() is not self._folder_search_worker:

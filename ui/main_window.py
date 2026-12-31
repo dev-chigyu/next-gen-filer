@@ -111,7 +111,7 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout()
 
         self.analyzer_btn = self._create_button("💾 空き容量", self.show_disk_space_info)
-        self.file_tools_btn = self._create_button("🔒 ファイル暗号化/完全削除", self.open_file_tools)
+        self.file_tools_btn = self._create_button("🔒 ファイル暗号化/シュレッダー", self.open_file_tools)
         self.hash_btn = self._create_button(
             "🔑 ハッシュを計算",
             self.open_hash_dialog,
@@ -388,7 +388,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "ディスク容量アナライザー", message)
 
     def open_file_tools(self):
-        """ファイル暗号化/完全削除ダイアログを開く"""
+        """ファイル暗号化/シュレッダーダイアログを開く"""
         FileToolsDialog(self).exec()
 
     def open_hash_dialog(self):

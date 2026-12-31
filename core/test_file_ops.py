@@ -1483,5 +1483,112 @@ class V194RegressionTests(FileOpsTestCase):
         self.assertEqual(read(os.path.join(self.dst, leftovers[0])), "old")
 
 
+class V195RegressionTests(FileOpsTestCase):
+    """v1.9.5: chmod / SFTP 認証 / known_hosts / create_zip の回帰テスト。"""
+
+    def test_make_writable_preserves_exec_bit(self):
+        import stat as stat_mod
+
+        d = os.path.join(self.src, "rodir")
+        os.makedirs(d)
+        os.chmod(d, 0o555)
+        try:
+            file_ops._make_writable(d)
+            mode = stat_mod.S_IMODE(os.stat(d).st_mode)
+            self.assertTrue(mode & stat_mod.S_IWUSR)
+            self.assertTrue(mode & stat_mod.S_IXUSR)  # 実行権限を外さない
+            self.assertTrue(mode & stat_mod.S_IRUSR)
+        finally:
+            os.chmod(d, 0o755)
+
+    def test_delete_readonly_tree_linux(self):
+        # 親フォルダが読み取り専用でも中身ごと消せること
+        d = os.path.join(self.src, "tree")
+        sub = os.path.join(d, "sub")
+        os.makedirs(sub)
+        write(os.path.join(sub, "ro.txt"), "x")
+        os.chmod(os.path.join(sub, "ro.txt"), 0o444)
+        os.chmod(sub, 0o555)
+        os.chmod(d, 0o555)
+        try:
+            file_ops.delete_item(d, permanent=True)
+        finally:
+            for root, dirs, files in os.walk(self.src):
+                for name in dirs + files:
+                    try:
+                        os.chmod(os.path.join(root, name), 0o755)
+                    except OSError:
+                        pass
+        self.assertFalse(os.path.exists(d))
+
+    def test_keyboard_interactive_only_password_prompts(self):
+        from core.network_fs import keyboard_interactive_responses
+
+        # 単一のパスワードプロンプト (NAS 等)
+        self.assertEqual(
+            keyboard_interactive_responses([("Password: ", False)], "secret"),
+            ["secret"],
+        )
+        # パスワード + 認証コード: コード側にパスワードを渡さない
+        self.assertEqual(
+            keyboard_interactive_responses(
+                [("Password: ", False), ("Verification code: ", True)], "secret"
+            ),
+            ["secret", ""],
+        )
+        # 認証コードだけなら返さない
+        self.assertEqual(
+            keyboard_interactive_responses([("One-time code: ", False)], "secret"),
+            [""],
+        )
+        # 複数プロンプトで不明なものには返さない
+        self.assertEqual(
+            keyboard_interactive_responses(
+                [("Username: ", True), ("Password: ", False)], "secret"
+            ),
+            ["", "secret"],
+        )
+
+    def test_known_hosts_ipv6_label(self):
+        from core.known_hosts import host_label
+
+        self.assertEqual(host_label("[::1]", 2222), "[::1]:2222")
+        self.assertEqual(host_label("::1", 2222), "[::1]:2222")
+        self.assertEqual(host_label("Example.COM", 22), "example.com")
+        self.assertEqual(host_label("example.com", 2222), "[example.com]:2222")
+
+    def test_known_hosts_broken_line_logged_and_kept_entries(self):
+        from core.known_hosts import KnownHosts, STATUS_KNOWN
+
+        path = os.path.join(self.root, "known_hosts")
+        kh = KnownHosts(path)
+        kh.add("example.com", 22, "ssh-ed25519", b"keyblob")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("broken-line\n")
+            f.write("host ssh-rsa !!!not-base64!!!\n")
+        with self.assertLogs("NextGenFiler", level="WARNING"):
+            status = kh.status("example.com", 22, "ssh-ed25519", b"keyblob")
+        self.assertEqual(status, STATUS_KNOWN)
+
+    def test_create_zip_rejects_escaping_archive_name(self):
+        write(os.path.join(self.src, "a.txt"), "a")
+        for bad in ("../evil", "..\\evil", "/tmp/evil", "sub/evil", "C:evil", ".."):
+            with self.assertRaises(ValueError, msg=bad):
+                file_ops.create_zip(
+                    [os.path.join(self.src, "a.txt")], self.dst, archive_name=bad
+                )
+        self.assertEqual(os.listdir(self.dst), [])
+
+    def test_create_zip_failure_leaves_no_partial_zip(self):
+        write(os.path.join(self.src, "a.txt"), "a")
+        with mock.patch.object(
+            file_ops.zipfile.ZipFile, "write", side_effect=OSError("disk full")
+        ):
+            with self.assertRaises(OSError):
+                file_ops.create_zip([os.path.join(self.src, "a.txt")], self.dst)
+        self.assertEqual(os.listdir(self.dst), [])  # 一時ファイルも残らない
+
+
+
 if __name__ == "__main__":
     unittest.main()

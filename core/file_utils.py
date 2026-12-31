@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import os
-import stat
 import struct
 import tempfile
 import unicodedata
@@ -35,6 +34,9 @@ MAX_CHUNK_SIZE = 64 * 1024 * 1024
 
 LEGACY_ITERATIONS = 100_000  # 旧形式 (Fernet) の反復回数
 LEGACY_SALT_SIZE = 16
+# 旧形式 (Fernet) は全体をメモリに読み込む方式のため、巨大ファイルでは
+# メモリ不足 (OOM) になりうる。チャンク化できないので上限を設けて明示的に断る
+LEGACY_MAX_SIZE = 512 * 1024 * 1024  # 512 MiB
 
 SHRED_CHUNK_SIZE = 1024 * 1024
 DEFAULT_SHRED_PASSES = 3
@@ -287,7 +289,19 @@ def _default_decrypt_path(file_path: str) -> str:
 
 
 def _decrypt_legacy(file_path: str, password: str) -> bytes:
-    """旧形式（salt(16) + Fernet トークン）を復号する。Fernet は全体をメモリに読み込む。"""
+    """旧形式（salt(16) + Fernet トークン）を復号する。Fernet は全体をメモリに読み込む。
+
+    Fernet トークンは全体で認証する形式のためチャンク化できない。
+    巨大ファイルでメモリ不足にならないよう、上限を超えたら明示的に断る
+    (現行形式で暗号化し直せば上限なく扱える)。
+    """
+    size = os.path.getsize(file_path)
+    if size > LEGACY_MAX_SIZE:
+        raise InvalidFileError(
+            "旧形式の暗号化ファイルは、全体をメモリに読み込む方式のため "
+            f"{LEGACY_MAX_SIZE // (1024 * 1024)} MiB を超えるものは復号できません。"
+            "現行形式で暗号化し直したファイルを使ってください。"
+        )
     with open(file_path, "rb") as f:
         content = f.read()
     if len(content) <= LEGACY_SALT_SIZE:
@@ -385,7 +399,7 @@ def shred_file(
         raise ValueError("上書き回数は 1 以上にしてください")
 
     if not os.access(file_path, os.W_OK):
-        os.chmod(file_path, stat.S_IREAD | stat.S_IWRITE)  # 読み取り専用属性を外す
+        file_ops._make_writable(file_path)  # 読み取り専用属性を外す (他の権限は保つ)
 
     size = os.path.getsize(file_path)
     grand_total = size * passes

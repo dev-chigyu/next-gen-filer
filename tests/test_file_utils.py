@@ -279,6 +279,14 @@ class LegacyFormatTests(FileUtilsTestCase):
         out = file_utils.decrypt_file(enc, "old-password")
         self.assertEqual(read_bytes(out), b"legacy content")
 
+    def test_legacy_oversize_rejected(self):
+        enc = self.path("big.txt.enc")
+        with open(enc, "wb") as f:
+            f.truncate(file_utils.LEGACY_MAX_SIZE + 1)
+        with self.assertRaises(file_utils.InvalidFileError):
+            file_utils.decrypt_file(enc, "old-password")
+        self.assertEqual(self.leftover_temp_files(), [])
+
     def test_legacy_wrong_password(self):
         src = self.make_file("old.txt", b"legacy content")
         enc = self.path("old.txt.enc")

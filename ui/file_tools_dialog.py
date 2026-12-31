@@ -1,4 +1,4 @@
-"""ファイル暗号化 / 完全削除（シュレッダー）ダイアログ。
+"""ファイル暗号化 / シュレッダー（上書き削除）ダイアログ。
 
 暗号化・復号・シュレッダーは別スレッドで実行し、進捗表示とキャンセルに対応する。
 処理の実体は core/file_utils.py（Qt 非依存）にある。
@@ -85,11 +85,11 @@ class ToolWorker(QThread):
 
 
 class FileToolsDialog(QDialog):
-    """ファイルの暗号化 / 復号と、完全削除（シュレッダー）を行うダイアログ"""
+    """ファイルの暗号化 / 復号と、シュレッダー（上書き削除）を行うダイアログ"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ファイル暗号化 / 完全削除")
+        self.setWindowTitle("ファイル暗号化 / シュレッダー")
         self.resize(650, 520)
 
         self._worker: "ToolWorker | None" = None
@@ -105,7 +105,7 @@ class FileToolsDialog(QDialog):
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.create_crypto_tab(), "🔒 AES暗号化 / 復号")
-        self.tabs.addTab(self.create_shredder_tab(), "🔥 完全削除 (シュレッダー)")
+        self.tabs.addTab(self.create_shredder_tab(), "🔥 シュレッダー (上書き削除)")
         layout.addWidget(self.tabs)
 
     def _create_path_row(self, line_edit: QLineEdit, placeholder: str) -> QHBoxLayout:
@@ -152,8 +152,19 @@ class FileToolsDialog(QDialog):
         confirm_row.addWidget(self.crypto_pwd_confirm)
         layout.addLayout(confirm_row)
 
-        self.delete_original_check = QCheckBox("暗号化に成功したら、元のファイルを完全削除する（シュレッダー）")
+        self.delete_original_check = QCheckBox("暗号化に成功したら、元のファイルを上書き削除する（シュレッダー。SSDでは消去を保証できません）")
         layout.addWidget(self.delete_original_check)
+
+        # 元ファイルの上書き回数はこのタブ側で持つ (シュレッダータブの
+        # スピンボックスを誤って読まないため)
+        shred_row = QHBoxLayout()
+        shred_row.addWidget(QLabel("元ファイルの上書き回数:"))
+        self.crypto_shred_passes_spin = QSpinBox()
+        self.crypto_shred_passes_spin.setRange(1, 7)
+        self.crypto_shred_passes_spin.setValue(file_utils.DEFAULT_SHRED_PASSES)
+        shred_row.addWidget(self.crypto_shred_passes_spin)
+        shred_row.addStretch()
+        layout.addLayout(shred_row)
 
         note = QLabel("※ 元のファイルは、上のチェックを入れない限り残ります。")
         note.setStyleSheet("color: #888;")
@@ -191,7 +202,7 @@ class FileToolsDialog(QDialog):
         layout.addWidget(warning)
 
         self.shred_path_input = QLineEdit()
-        layout.addLayout(self._create_path_row(self.shred_path_input, "完全に削除したいファイルを選択..."))
+        layout.addLayout(self._create_path_row(self.shred_path_input, "上書き削除したいファイルを選択..."))
 
         passes_row = QHBoxLayout()
         passes_row.addWidget(QLabel("上書き回数:"))
@@ -203,7 +214,7 @@ class FileToolsDialog(QDialog):
         passes_row.addStretch()
         layout.addLayout(passes_row)
 
-        shred_button = QPushButton("🔥 ファイルを完全に削除する (シュレッダー実行)")
+        shred_button = QPushButton("🔥 ファイルを上書き削除する (シュレッダー実行)")
         shred_button.setStyleSheet(SHRED_BUTTON_STYLE)
         shred_button.clicked.connect(self.handle_shred)
         layout.addWidget(shred_button)
@@ -264,10 +275,11 @@ class FileToolsDialog(QDialog):
             return
 
         delete_original = self.delete_original_check.isChecked()
-        shred_passes = self.shred_passes_spin.value()
+        shred_passes = self.crypto_shred_passes_spin.value()
         if delete_original and not self._confirm(
             "元ファイルの削除の確認",
-            "暗号化と検証に成功したあと、元のファイルを完全削除します（元に戻せません）。\n\n"
+            "暗号化と検証に成功したあと、元のファイルを上書き削除します（元に戻せません）。\n"
+            "※ 上書き削除のため、SSDでは消去を保証できません。\n\n"
             f"{os.path.normpath(path)}\n\nよろしいですか？",
         ):
             return
@@ -279,7 +291,7 @@ class FileToolsDialog(QDialog):
                 encrypt_cb = verify_cb = shred_cb = _stage(report, 0, 100)
 
             output = file_utils.encrypt_file(path, password, progress=encrypt_cb, is_cancelled=is_cancelled)
-            result = {"output": output, "deleted": False, "delete_error": None, "original_damaged": False}
+            result = {"output": output, "deleted": False, "delete_error": None, "original_damaged": False, "cancelled": False}
             if not delete_original:
                 return result
 
@@ -287,11 +299,20 @@ class FileToolsDialog(QDialog):
             shred_started = False
             try:
                 file_utils.verify_file(output, password, progress=verify_cb, is_cancelled=is_cancelled)
+                if is_cancelled():
+                    raise file_utils.OperationCancelled("キャンセルされました")
                 shred_started = True
                 file_utils.shred_file(path, passes=shred_passes, progress=shred_cb, is_cancelled=is_cancelled)
                 result["deleted"] = True
             except file_utils.OperationCancelled:
-                result["delete_error"] = "キャンセルされました"
+                if not shred_started:
+                    # 上書き開始前のキャンセルは「成功」として扱わない。
+                    # 暗号化ファイルは出来ているが、元ファイルは無事なまま
+                    # キャンセルとして知らせる
+                    result["delete_error"] = "キャンセルされました（元ファイルは削除していません）"
+                    result["cancelled"] = True
+                else:
+                    result["delete_error"] = "キャンセルされました"
             except Exception as exc:  # noqa: BLE001
                 result["delete_error"] = str(exc) or type(exc).__name__
             result["original_damaged"] = shred_started and not result["deleted"]
@@ -301,6 +322,15 @@ class FileToolsDialog(QDialog):
 
     def _after_encrypt(self, result: dict):
         output = os.path.normpath(result["output"])
+        if result.get("cancelled"):
+            QMessageBox.information(
+                self,
+                "キャンセルしました",
+                f"暗号化ファイルは作成済みです:\n{output}\n\n"
+                "元ファイルの上書き削除は、開始前にキャンセルされたため行っていません。",
+            )
+            self._clear_crypto_fields()
+            return
         if result["deleted"]:
             QMessageBox.information(
                 self, "暗号化成功", f"ファイルを暗号化しました:\n{output}\n\n元のファイルを上書き消去しました。"
@@ -364,7 +394,8 @@ class FileToolsDialog(QDialog):
         size = file_ops.format_size(os.path.getsize(path))
         if not self._confirm(
             "最終確認 - シュレッダー",
-            f"本当に以下のファイルを完全に削除しますか？\n\n{os.path.normpath(path)}\nサイズ: {size}\n\n"
+            f"本当に以下のファイルを上書き削除しますか？\n\n{os.path.normpath(path)}\nサイズ: {size}\n\n"
+            "※ 上書き削除のため、SSDでは消去を保証できません。\n"
             "（元に戻すことはできません）",
         ):
             return
@@ -375,7 +406,7 @@ class FileToolsDialog(QDialog):
             )
 
         self._run(
-            "完全削除",
+            "シュレッダー",
             task,
             self._after_shred,
             cancel_message="キャンセルしました。\nファイルは一部が上書きされた状態で残っています（中身は元に戻せません）。",
